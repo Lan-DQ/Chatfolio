@@ -174,6 +174,42 @@ def _merge_pending(primary, related):
             'evidence': _evidence(ref for row in (primary, *related) for ref in row['evidence'])}
 
 
+def _same_pending_for_cleanup(left, right, relay):
+    if left.get('profile_key') != right.get('profile_key'):
+        return False
+    if left.get('answer') and right.get('answer') and left['answer'] != right['answer']:
+        return False
+    for key in ('date', 'time', 'end_date', 'end_time', 'location', 'kind'):
+        old, new = left['fields'].get(key), right['fields'].get(key)
+        if old and new and old != new:
+            return False
+    if relay(left, right):
+        return True
+    if not _same_pending(left, right):
+        return False
+    same_title = _normalize_title(left['title']) == _normalize_title(right['title'])
+    def sources(row):
+        return {(ref['id'], ref['version'], ref.get('section', ''), '' if same_title else quote)
+                for ref in row['evidence']
+                if same_title or len(quote := _normalize_title(ref.get('quote') or '')) >= 8}
+    return bool(sources(left) & sources(right))
+
+
+def _combine_pending_candidates(primary, group):
+    merged = _merge_pending(primary, group)
+    fields = dict(merged['fields'])
+    for row in group:
+        for key in ('date', 'time', 'end_date', 'end_time', 'location', 'kind'):
+            if row['fields'].get(key) and not fields.get(key):
+                fields[key] = row['fields'][key]
+    merged['fields'] = fields
+    for key in ('candidates', 'profile_questions'):
+        combined = {_json(item): item for row in (primary, *group) for item in (row.get(key) or ())}
+        if combined:
+            merged[key] = list(combined.values())
+    return merged
+
+
 def _same_evidenced_item(existing, candidate, evidence):
     if any(existing[field] != candidate[field] for field in ('kind', 'time', 'end_date', 'end_time')):
         return False
@@ -399,6 +435,60 @@ class Calendar:
                 return _merge_pending(row, self._related_pending(db, account, row))
             return row
 
+    def cleanup_pending(self, account, *, apply=False):
+        """Find evidenced duplicates and optionally merge them in a reversible transaction."""
+        connection = self._transaction() if apply else closing(self._connect())
+        with connection as db:
+            rows = self._pending_rows(db, account)
+            relay = _relay_matcher(db, account)
+            pending = [row for row in rows if row['status'] == 'pending']
+            resolved = [row for row in rows if row['status'] in ('accepted', 'ignored')]
+            groups = []
+            for row in pending:
+                terminal = next((item for item in resolved if _same_pending_for_cleanup(row, item, relay)), None)
+                if terminal:
+                    group = next((group for group in groups if group[0]['id'] == terminal['id']
+                                  and all(_same_pending_for_cleanup(row, item, relay) for item in group)), None)
+                    if group is None:
+                        groups.append([terminal, row])
+                    else:
+                        group.append(row)
+                    continue
+                group = next((group for group in groups if group[0]['status'] == 'pending'
+                              and all(_same_pending_for_cleanup(row, item, relay) for item in group)), None)
+                if group is None:
+                    groups.append([row])
+                else:
+                    group.append(row)
+            groups = [group for group in groups if len(group) > 1]
+            matched = sum(len(group) - 1 for group in groups)
+            result = {'checked': len(pending), 'duplicates': matched, 'merged': 0,
+                      'titles': list(dict.fromkeys(group[0]['title'] for group in groups))}
+            if not (apply and groups):
+                return result
+            before, after = {}, {}
+            for group in groups:
+                leader = group[0] if group[0]['status'] != 'pending' else max(group, key=_pending_priority)
+                others = [row for row in group if row['id'] != leader['id']]
+                if leader['status'] == 'pending':
+                    before[leader['id']] = leader
+                    after[leader['id']] = _combine_pending_candidates(leader, others)
+                for row in others:
+                    before[row['id']] = row
+                    after[row['id']] = {**row, 'status': 'merged', 'merged_into': leader['id']}
+            self._write_pending_states(db, account, after)
+            audit = db.execute('''INSERT INTO calendar_history(account,id,created_at,action,before,after)
+                                VALUES(?,?,?,?,?,?)''',
+                               (account, 'pending:' + uuid4().hex, _now(), '合并重复待定',
+                                _json({'rows': before}),
+                                _json({'title': f'合并 {matched} 条重复待定', 'rows': after})))
+            return {**result, 'merged': matched, 'undo_id': str(audit.lastrowid)}
+
+    @staticmethod
+    def _write_pending_states(db, account, rows):
+        db.executemany('UPDATE calendar_pending SET status=?,value=? WHERE account=? AND id=?',
+                       [(row['status'], _json(row), account, key) for key, row in rows.items()])
+
     def read_profile(self, account, key=None):
         if not key:
             with closing(self._connect()) as db:
@@ -537,6 +627,13 @@ class Calendar:
             if row is None or row['undone']:
                 raise ValueError('这条变更已撤销或不存在。')
             change = self._history_row(row)
+            if change['action'] == '合并重复待定':
+                for key, after in change['after']['rows'].items():
+                    if self._one(db, 'calendar_pending', account, key) != after:
+                        raise ValueError('待定事项已有后续变更，无法还原这次合并。')
+                self._write_pending_states(db, account, change['before']['rows'])
+                db.execute('UPDATE calendar_history SET undone=1 WHERE account=? AND seq=?', (account, change_id))
+                return {'id': change['event_id'], 'title': '已撤销待定合并'}
             current = self._one(db, 'calendar_events', account, change['event_id'])
             # Restoration increments the version, so an earlier change can be undone if
             # its recorded result matches the restored fields.
@@ -567,7 +664,7 @@ class Calendar:
         if default_ready is not None:
             row['default_ready'] = bool(default_ready)
         same_relay = _relay_matcher(db, account)
-        matching = [other for other in self._pending_rows(db, account)
+        matching = [other for other in self._pending_rows(db, account) if other['status'] != 'merged'
                     if _same_pending(other, row) or same_relay(other, row)]
         for other in matching:
             if other['status'] in ('accepted', 'ignored'):
@@ -580,7 +677,10 @@ class Calendar:
             return merged
         db.execute('INSERT OR IGNORE INTO calendar_pending VALUES(?,?,?,?)',
                    (account, identifier, 'pending', _json(row)))
-        return self._one(db, 'calendar_pending', account, identifier)
+        saved = self._one(db, 'calendar_pending', account, identifier)
+        if saved['status'] == 'merged':
+            return {'id': saved['merged_into'], 'status': 'suppressed'}
+        return saved
 
     def resolve(self, account, pending_id, action, fields=None):
         with self._transaction() as db:

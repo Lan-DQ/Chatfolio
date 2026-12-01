@@ -24,6 +24,7 @@ class PluginHost(QWidget):
         super().__init__()
         self.library = PluginLibrary(data_root) if data_root is not None else None
         self.factories = {'text-actions': lambda manifest: TextActions(self.library, manifest)}
+        self.bundled = []
         self._entries = {}
         self._views = {}
         self.active_id = None
@@ -45,11 +46,13 @@ class PluginHost(QWidget):
         self.hide()
         self.reload()
 
-    def register_view(self, name, factory):
+    def register_view(self, name, factory, *, bundled=None):
         """Register a host-owned panel renderer before enabling its plugin entries."""
         if name in self.factories:
             raise ValueError('插件视图已注册。')
         self.factories[name] = factory
+        if bundled is not None:
+            self.bundled.append(bundled)
         self.reload()
 
     @staticmethod
@@ -70,6 +73,8 @@ class PluginHost(QWidget):
         for key in tuple(self._views):
             if eligible.get(key) != self._entries.get(key):
                 view = self._views.pop(key)
+                if hasattr(view, 'dispose'):
+                    view.dispose()
                 self.views.removeWidget(view)
                 view.deleteLater()
                 if key == self.active_id:
@@ -108,6 +113,11 @@ class PluginHost(QWidget):
         self.views.setCurrentWidget(self._views[identifier])
         self.show()
         return True
+
+    def dispose(self):
+        for view in self._views.values():
+            if hasattr(view, 'dispose'):
+                view.dispose()
 
 
 class PluginDialog(QDialog):
@@ -212,7 +222,7 @@ class PluginDialog(QDialog):
             self.feedback.setText(str(exc))
             return
         bundled, local = self.lists
-        entries = {manifest['id']: (manifest, None) for manifest in CATALOG}
+        entries = {manifest['id']: (manifest, None) for manifest in (*CATALOG, *self.window.plugin_host.bundled)}
         for key, record in self.catalog.items():
             manifest = record['manifest']
             if key not in entries or self._version(manifest) >= self._version(entries[key][0]):

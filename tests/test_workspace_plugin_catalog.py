@@ -8,7 +8,7 @@ from zipfile import ZipFile
 import pytest
 
 from workspace_plugin_catalog import (
-    INDEX_URL, RELEASE_URL, cached_index, check_program, download_plugin, parse_index, refresh_index,
+    INDEX_URL, RAW_INDEX_URL, RELEASE_URL, cached_index, check_program, download_plugin, parse_index, refresh_index,
 )
 from workspace_plugins import CATALOG, MANIFEST, PluginLibrary
 
@@ -74,6 +74,23 @@ def test_catalog_rejects_invalid_release_path_or_digest(field, value):
     entry[field] = value
     with pytest.raises(ValueError, match='格式有误'):
         parse_index(index(entry))
+
+
+def test_catalog_uses_raw_github_when_api_is_rate_limited(tmp_path):
+    plugin = deepcopy(CATALOG[0])
+    entry = record(b'fixture', plugin, 'text.zip')
+    seen = []
+
+    def open_url(url):
+        seen.append(url)
+        if url == INDEX_URL:
+            raise HTTPError(url, 403, 'rate limit', {}, None)
+        return BytesIO(index(entry))
+
+    loaded = refresh_index(tmp_path, opener=open_url)
+    assert seen == [INDEX_URL, RAW_INDEX_URL]
+    assert loaded[plugin['id']] == entry
+    assert cached_index(tmp_path) == loaded
 
 
 def test_refused_loopback_proxy_retries_with_fresh_github_request(monkeypatch):

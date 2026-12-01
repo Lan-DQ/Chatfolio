@@ -30,6 +30,8 @@ class ChatsPage(QSplitter):
         self.avatar_cache = OrderedDict()
         self.preview_links = {}
         self.preview_is_older = False
+        self.preview_reference = None
+        self.preview_revision = 0
         self.setChildrenCollapsible(False)
         left, list_layout = card(margins=(12, 12, 12, 10), spacing=7)
         left.setMinimumWidth(331)
@@ -181,6 +183,8 @@ class ChatsPage(QSplitter):
         self.more.hide()
         self.latest.hide()
         self.preview_is_older = False
+        self.preview_reference = None
+        self.preview_revision += 1
 
     def selected_sessions(self):
         order = {row["id"]: n for n, row in enumerate(self.rows)}
@@ -482,6 +486,10 @@ class ChatsPage(QSplitter):
 
     def _request_preview(self, session_id, before=None, *, live=False):
         account = self.app.account_id()
+        if not live:
+            self.preview_revision += 1
+            self.preview_reference = None
+        revision = self.preview_revision
         need_avatar = not live and before is None and hasattr(self.service, "avatar") and session_id not in self.avatar_cache
 
         def read():
@@ -490,7 +498,8 @@ class ChatsPage(QSplitter):
             return rows, data
 
         def done(result):
-            if account != self.app.account_id() or self.active_session != session_id:
+            if (account != self.app.account_id() or self.active_session != session_id
+                    or revision != self.preview_revision):
                 return
             rows, data = result
             if need_avatar:
@@ -507,9 +516,94 @@ class ChatsPage(QSplitter):
             self._render_preview(rows, before, session_id)
 
         def failed(description):
-            if not live and self.app.account_id() == account and self.active_session == session_id:
+            if (not live and revision == self.preview_revision and self.app.account_id() == account
+                    and self.active_session == session_id):
                 self.messages.setPlainText(f"无法读取这个会话\n\n{description}")
         self.app.run("", read, done, "preview", failed)
+
+    def open_session(self, session_id):
+        if not session_id:
+            return False
+        row = next((item for item in self.rows if item['id'] == session_id), None)
+        if not row:
+            return False
+        index = next((i for i, item in enumerate(self.model.rows) if item['id'] == session_id), None)
+        if index is None:
+            self.search.clear()
+            self.set_category('service' if row.get('category') == 'service' else 'all')
+            index = next((i for i, item in enumerate(self.model.rows) if item['id'] == session_id), None)
+        if index is None:
+            return False
+        target = self.model.index(index)
+        self.session_list.setCurrentIndex(target)
+        self.session_list.scrollTo(target)
+        return True
+
+    def open_reference(self, source):
+        """Show the cited message and nearby messages in the regular conversation page."""
+        identifier, session = source.get('id'), source.get('session_id')
+        if not identifier or not session:
+            self.app.notice('原消息位置不可用。', True)
+            return
+        account = self.app.account_id()
+        connected = bool(self.app.connection.get('connected'))
+        if not self.open_session(session):
+            self.active_session = session
+            self.chat_title.setText(source.get('title') or '消息引用')
+            self.chat_subtitle.setText('消息引用')
+            self.chat_empty.hide()
+            self.messages.show()
+        self.preview_revision += 1
+        revision = self.preview_revision
+        self.preview_is_older = True
+        self.preview_reference = None
+        self.messages.setPlainText('正在定位原消息…')
+        self.more.hide()
+        self.latest.hide()
+
+        def read():
+            workspace = getattr(self.service, 'workspace', None)
+            version = source.get('version')
+            if version is not None and workspace is not None:
+                exact = workspace.message(account, identifier, version)
+                if exact and exact.get('wxid') == session:
+                    rows = workspace.context(account, identifier, limit=8)
+                    if not any(row.get('id') == identifier for row in rows):
+                        rows.append(exact)
+                    return [exact if row.get('id') == identifier else row for row in rows], identifier
+            cursor = source.get('cursor')
+            if connected and isinstance(cursor, (tuple, list)) and len(cursor) == 4:
+                rows = self.service.preview(session, 50, int(cursor[0]) + 1)
+                match = next((row for row in rows if tuple(row.get('cursor') or ()) == tuple(cursor)), None)
+                if match:
+                    return rows, match['id']
+            return [], None
+
+        def still_selected():
+            return (revision == self.preview_revision and account == self.app.account_id()
+                    and self.active_session == session)
+
+        def done(result):
+            if not still_selected():
+                return
+            rows, target = result
+            if target is None:
+                self.messages.setPlainText('本机已无法定位这条原消息，可回右栏查看当时的摘录。')
+                self.latest.setVisible(connected)
+                return
+            self.preview_rows = rows
+            self.rendered_session = session
+            self.preview_reference = target
+            self._paint_messages()
+            self.messages.scrollToAnchor('assistant-reference')
+            self.latest.setVisible(connected)
+
+        def failed(error):
+            if still_selected():
+                self.messages.setPlainText(f'无法定位这条原消息 · {error}')
+                self.latest.setVisible(connected)
+
+        self.app.run('', read, done, 'assistant-evidence', failed)
 
     def _go_data(self, tab):
         if self.active_session and self.active_session not in self.model.selected:
@@ -579,7 +673,10 @@ class ChatsPage(QSplitter):
                 markup.append(f'<p align="center" style="margin-top:14px;margin-bottom:18px;color:{theme["muted"]};font-size:10px">{day}</p>')
                 previous_day = day
             sender = html_text(message.get("sender") or ("我" if owner else "微信消息"))
-            markup.append(f'<p align="{align}" style="margin-top:9px;margin-bottom:3px;color:{theme["link"]}"><b>{sender}</b><span style="color:{theme["muted"]};font-size:10px"> &nbsp;{stamp}</span></p>')
+            focused = self.preview_reference is not None and message.get('id') == self.preview_reference
+            anchor = '<a name="assistant-reference"></a>' if focused else ''
+            source_tag = ' &nbsp;· 引用原文' if focused else ''
+            markup.append(f'<p align="{align}" style="margin-top:9px;margin-bottom:3px;color:{theme["link"]}">{anchor}<b>{sender}</b><span style="color:{theme["muted"]};font-size:10px"> &nbsp;{stamp}{source_tag}</span></p>')
             text = html_text(message.get("text")).replace("  ", " &nbsp;")
             content = []
             if text:

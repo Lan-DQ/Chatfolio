@@ -15,7 +15,7 @@
 2. 把 token 存到本目录下的 `.token` 文件（该文件已在 .gitignore 中，不会被提交），
    或设置环境变量 `GH_TOKEN` / `GITHUB_TOKEN`。
 3. 运行：
-       python publish_release.py --zip Chatfolio-v3.2.15-win64.zip
+       python publish_release.py --zip Chatfolio-v4.0.0-win64.zip
    常用参数：
        --zip 指定压缩包路径（默认自动从发布目录打包）
        --notes 指定发布说明文件（默认用 RELEASE_NOTES.md，没有就自动生成）

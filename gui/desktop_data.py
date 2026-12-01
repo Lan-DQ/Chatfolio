@@ -816,5 +816,11 @@ class DataPage(QWidget):
         self.app.run('复查已分析消息', lambda: self.app.analysis_call(self.service.recheck, days),
                      self.app.refreshed, 'refresh')
 
-    def refresh(self, ids=None):
-        self.app.run("刷新追踪", lambda: self.app.analysis_call(self.service.refresh, ids, True), self.app.refreshed, "refresh")
+    def refresh(self, ids=None, *, finished=None, failed=None):
+        def complete(result):
+            self.app.refreshed(result)
+            if finished:
+                finished(result)
+
+        return self.app.run("刷新追踪", lambda: self.app.analysis_call(self.service.refresh, ids, True),
+                            complete, "refresh", failed)

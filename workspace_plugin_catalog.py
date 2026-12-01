@@ -13,6 +13,7 @@ from workspace_plugins import MAX_MANIFEST, PLUGIN_SCHEMAS, read_package, valida
 
 REPO = 'Lan-DQ/WeChatExportPlus'
 INDEX_URL = f'https://api.github.com/repos/{REPO}/contents/plugin-catalog.json?ref=main'
+RAW_INDEX_URL = f'https://raw.githubusercontent.com/{REPO}/main/plugin-catalog.json'
 RELEASE_URL = f'https://github.com/{REPO}/releases/download'
 RELEASE_API = f'https://api.github.com/repos/{REPO}/releases'
 MAX_INDEX = 256 * 1024
@@ -93,8 +94,14 @@ def cached_index(data_root):
 def refresh_index(data_root, *, opener=None):
     opener = opener or _open
     try:
-        with opener(INDEX_URL) as response:
-            raw = response.read(MAX_INDEX + 1)
+        try:
+            with opener(INDEX_URL) as response:
+                raw = response.read(MAX_INDEX + 1)
+        except OSError as exc:
+            if isinstance(exc, HTTPError) and exc.code not in (403, 429):
+                raise
+            with opener(RAW_INDEX_URL) as response:
+                raw = response.read(MAX_INDEX + 1)
     except HTTPError as exc:
         if exc.code == 404:
             raise ValueError('GitHub 插件目录尚未发布。内置插件和本地安装仍可使用。') from exc

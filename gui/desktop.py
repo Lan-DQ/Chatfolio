@@ -10,6 +10,7 @@ from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import QApplication, QDialog, QFrame, QGraphicsOpacityEffect, QMainWindow, QPlainTextEdit, QProgressBar, QSplitter, QStackedWidget, QWidget
 
 from gui.desktop_appearance import app_icon, appearance, apply_theme, nav_ink, palette, reduce_motion
+from gui.desktop_assistant import AssistantPanel, bundled_assistant
 from gui.desktop_motion import SlidingChoices
 from gui.desktop_onboarding import Onboarding
 from gui.desktop_help import HelpDialog
@@ -39,6 +40,8 @@ ERROR_REDACTION = re.compile(r"(?<![A-Fa-f0-9])(?:sk-[A-Za-z0-9_-]{8,}|[A-Fa-f0-
 class Dispatch(QObject):
     finished = Signal(object, object, object)
     analysis_progress = Signal(object)
+    assistant_progress = Signal(object, str)
+    account_changed = Signal()
 
 
 class MainWindow(QMainWindow):
@@ -50,6 +53,7 @@ class MainWindow(QMainWindow):
         self.pending_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wechat-pending")
         self.review_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wechat-review")
         self.ofm_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="wechat-ofm")
+        self.assistant_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chatfolio-assistant")
         self.analysis_dialog = None
         self.dispatch = Dispatch(self)
         self.dispatch.finished.connect(self._finished, Qt.ConnectionType.QueuedConnection)
@@ -60,7 +64,7 @@ class MainWindow(QMainWindow):
         self.onboarding = None
         self._notice_is_error = False
         self._page_motion = None
-        self.setWindowTitle("Chatfolio")
+        self.setWindowTitle(f"Chatfolio {APP_VERSION.split('.', 1)[0]}")
         self._update_app_icon()
         self.resize(1270, 840)
         self.setMinimumSize(1060, 700)
@@ -91,6 +95,13 @@ class MainWindow(QMainWindow):
         self.calendar = CalendarPage(self)
         self.stacks.addWidget(self.calendar)
         self.plugin_host = PluginHost(getattr(service, 'data_root', None))
+        self.assistant_manifest = None
+        assistant = bundled_assistant() if self.plugin_host.library is not None else None
+        if assistant:
+            manifest, factory = assistant
+            self.assistant_manifest = manifest
+            self.plugin_host.register_view(manifest['view'], lambda _: AssistantPanel(self, factory(self.service)),
+                                           bundled=manifest)
         self.stacks.currentChanged.connect(self._set_plugin_surface)
         self.dispatch.analysis_progress.connect(self.data_page.analysis_progress)
         self.dispatch.analysis_progress.connect(self._analysis_calendar_progress)
@@ -104,6 +115,10 @@ class MainWindow(QMainWindow):
         self.status = label("就绪", "small", True)
         self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         footer.addWidget(self.status, 1)
+        if self.assistant_manifest:
+            self.assistant_launcher = button('群聊助手', self.open_assistant, 'quiet', 'chat')
+            self.assistant_launcher.setToolTip('在右侧打开群聊助手')
+            footer.addWidget(self.assistant_launcher)
         footer.addWidget(self.plugin_host.page_launcher)
         footer.addWidget(self.plugin_host.launcher)
         self.update_checker = UpdateChecker(self)
@@ -172,7 +187,7 @@ class MainWindow(QMainWindow):
         mark.addWidget(logo)
         brand = box(spacing=0)
         brand.addWidget(label("Chatfolio", "brand"))
-        brand.addWidget(label("微信会话手账", "railCaption"))
+        brand.addWidget(label(f"微信会话手账 · {APP_VERSION.split('.', 1)[0]}", "railCaption"))
         mark.addLayout(brand)
         mark.addStretch()
         outer.addLayout(mark)
@@ -406,13 +421,15 @@ class MainWindow(QMainWindow):
         if title:
             self.notice(f"{title}…")
             self.spinner.show()
-        fast_reads = {"calendar", "tracks", "sessions", "preview", "avatars", "evidence", "api_settings", "profile-load"}
+        fast_reads = {"calendar", "tracks", "sessions", "preview", "avatars", "evidence", "api_settings", "profile-load", "assistant-evidence"}
         if isinstance(channel, str) and channel.startswith(('pending-local:', 'calendar-write:')):
             pool = self.pending_pool
         elif isinstance(channel, str) and channel.startswith("pending-review:"):
             pool = self.review_pool
         elif channel == 'api' or isinstance(channel, str) and channel.startswith('ofm-'):
             pool = self.ofm_pool
+        elif channel == 'chat-assistant':
+            pool = self.assistant_pool
         else:
             pool = self.read_pool if channel in fast_reads else self.pool
         future = pool.submit(fn)
@@ -494,6 +511,25 @@ class MainWindow(QMainWindow):
 
     def show_plugins(self):
         self.present_panel(PluginDialog(self))
+
+    def open_assistant(self):
+        manifest = self.assistant_manifest
+        if not manifest:
+            return
+        key = manifest['id']
+        try:
+            current = self.plugin_host.library.entries().get(key)
+            if current is None:
+                self.plugin_host.library.install(manifest)
+                self.plugin_host.reload()
+        except (ValueError, OSError) as error:
+            self.notice(f'无法打开群聊助手 · {error}', True)
+            return
+        if not self.plugin_host.open(key):
+            self.show_plugins()
+            self.notice('群聊助手已停用，可以从「已安装」重新启用。')
+        else:
+            self.plugin_host.views.currentWidget().setFocus()
 
     def _set_plugin_surface(self, index):
         self.plugin_host.set_page(HOST_PAGES[index] if 0 <= index < len(HOST_PAGES) else None)
@@ -589,6 +625,7 @@ class MainWindow(QMainWindow):
             self.chats.reset()
             self.data_page.reset()
             self.calendar.reset()
+            self.dispatch.account_changed.emit()
         if connected:
             self.reload_sessions()
             self.auto_refresh()
@@ -826,6 +863,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         self.update_checker.stop()
         self.live_chat_timer.stop()
+        self.plugin_host.dispose()
         if self.jobs:
             if not self.closing:
                 self.closing = True
@@ -844,6 +882,7 @@ class MainWindow(QMainWindow):
         self.pending_pool.shutdown(wait=True, cancel_futures=True)
         self.review_pool.shutdown(wait=True, cancel_futures=True)
         self.ofm_pool.shutdown(wait=True, cancel_futures=True)
+        self.assistant_pool.shutdown(wait=True, cancel_futures=True)
         if hasattr(self.service, "close"):
             self.service.close()
         event.accept()

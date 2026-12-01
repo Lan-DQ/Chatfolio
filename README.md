@@ -1,40 +1,32 @@
-# Chatfolio
+# Chatfolio 4
 
-在 Windows 上浏览自己的微信会话、维护聊天归档，并把追踪会话的增量整理成可追溯的日程。
+把微信里的通知、资料和日程放进一个 Windows 工作台。群里消息太多时，打开右侧助手问一句。找到的答案可以点回原消息。
 
-- 会话列表区分群聊、私聊与订阅服务。支持搜索、标签、批量选中、头像、消息和附件预览。
-- 普通归档默认累积更新，追踪按会话和日期落盘。两者共用 SQLite 索引。
-- 日程有月历、截止提醒、待定和变更记录。可以手工编辑、读取消息依据或撤销变更。
-- AI 分析支持 DeepSeek 官方 API、兼容接口，以及 WorkBuddy、TRAE、QoderCN 网页授权。默认同时处理三个不同会话，可在数据页调整。
+- **会话**可以浏览消息、找资料，也能按需要导出。
+- **数据**可以追踪常用群，把新消息交给 AI 整理成日程。
+- **日程**里有月历、待定和变更记录。想复核时随时可以打开原文。
+- **插件中心**里可以装文本整理、格式转换和链接下载工具。
 
-运行包解压后双击 Chatfolio.exe。请参阅 [使用说明](./使用说明.md)。
+链接下载已实测 B 站公开视频和图文图片。抖音会受平台登录条件影响，快手适配还在验证。
 
-## 软件更新
+## 下载和更新
 
-本仓库维护 Chatfolio 源码。已发行客户端通过原 WeChatExportPlus 仓库检测程序更新并加载插件目录。
+第一次安装可以选目录。已经用过 3.x 的，在「软件更新」里检查，按提示覆盖原安装。原来的日程、设置和插件会随安装保留。[下载 Windows 版](https://github.com/Lan-DQ/WeChatExportPlus/releases/latest)
 
-工作台启动后会自动检查 GitHub 的正式版本。你也可以在「使用指南」里点「检查更新」。发现新版时，点底栏提示可前往发布页下载。
+先从左下角「微信连接」连到自己的账号。要使用助手或自动分析，再到「AI 与接口」选一个第三方账号或 API。软件里的「使用指南」有每一步的操作方法。
 
-维护者发布新版时，先修改 [版本号](./workspace_updates.py) 中的 `APP_VERSION` 并重新构建，再到 [GitHub Releases](https://github.com/Lan-DQ/WeChatExportPlus/releases) 发布带 Windows 压缩包的公开正式版本。发布标签与程序版本保持一致，例如 `v3.2.2`。
+## 开发
 
-## 从源码运行
+Windows 上使用 Python 3.12。在本仓库旁边放一份群聊助手源码 `Chatfolio-Chat-Assistant`。准备包含 `runtime`、`dll` 和 `resources` 的微信读取组件。第三方账号登录还需要用 `--ofm-runtime` 指定 OFM 运行时。
 
-在 Windows 安装 Python 3.12 和 requirements.txt 中的依赖，并准备原有微信读取组件及运行时。
-
-~~~powershell
+```powershell
 python -m pip install -r requirements.txt
+python -m pip install -e ../Chatfolio-Chat-Assistant
 npm ci --prefix scripts
 python windows_app.py
-~~~
-
-运行固定用途的回归测试和构建 Windows 包。
-
-~~~powershell
-python -m pip install pytest pyinstaller
 python -m pytest -q
-python build_dist_plus.py --kernel "<包含 runtime、dll、resources 的目录>"
-~~~
+python build_dist_plus.py --kernel "<内核组件目录>" --out dist/Chatfolio
+python build_release_artifacts.py dist/Chatfolio --out dist
+```
 
-如果需要在构建包中支持 WorkBuddy、TRAE 和 QoderCN 网页授权，构建时需同时传入 `--ofm-runtime "<OFM 2.5.4 和 Node 运行组件目录>"`。
-
-内核继承自 [WeChat-Export-Tool](https://github.com/Ray0612/WeChat-Export-Tool)。上游许可证见 [GPLv3](./LICENSE-upstream-GPLv3)。
+源码在本仓库维护。程序更新和插件目录由原发布仓库提供，旧客户端也能继续使用。微信读取组件源自 WeChat Export Tool。[原发布仓库](https://github.com/Lan-DQ/WeChatExportPlus) · [插件接口](docs/plugin-host.md) · [上游项目](https://github.com/Ray0612/WeChat-Export-Tool) · [许可证](LICENSE-upstream-GPLv3)

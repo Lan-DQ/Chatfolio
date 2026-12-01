@@ -3,7 +3,7 @@ import json
 import re
 from urllib.parse import urlsplit
 
-APP_VERSION = '3.2.15'
+APP_VERSION = '4.0.0'
 REPOSITORY = 'Lan-DQ/WeChatExportPlus'
 RELEASES_URL = f'https://github.com/{REPOSITORY}/releases'
 LATEST_RELEASE_API = f'https://api.github.com/repos/{REPOSITORY}/releases/latest'
