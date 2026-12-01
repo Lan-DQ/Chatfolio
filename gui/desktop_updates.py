@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QDialog
 
 from gui.desktop_widgets import box, button, label
 from workspace_updates import (APP_VERSION, LATEST_RELEASE_API, MIRROR_RELEASE_API, RELEASES_URL,
-                               newer_release, release_tag_from_redirect, release_update)
+                               mirror_manifest, newer_release, release_tag_from_redirect, release_update)
 
 
 LATEST_RELEASE_PAGE = RELEASES_URL + '/latest'
@@ -102,7 +102,7 @@ class UpdateChecker(QObject):
             try:
                 if reply.error() != QNetworkReply.NetworkError.NoError or status != 200:
                     raise ValueError('备用服务器不可用。')
-                self._available(release_update(self.body, APP_VERSION))
+                self._available(newer_release(mirror_manifest(self.body)['tag_name'], APP_VERSION))
             except ValueError:
                 self.status = 'GitHub 和备用服务器暂时都无法检查更新。'
         elif redirect_only:

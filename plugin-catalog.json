@@ -1,0 +1,79 @@
+{
+  "schema": 1,
+  "plugins": [
+    {
+      "manifest": {
+        "schema": 3,
+        "id": "chatfolio.group-assistant",
+        "name": "群聊助手",
+        "version": "1.0.0",
+        "publisher": "Chatfolio",
+        "description": "问群里的消息和日程，查到的结论可以跳回原文。",
+        "host_api": 1,
+        "min_app_version": "4.0.0",
+        "pages": [
+          "chats",
+          "data",
+          "calendar"
+        ],
+        "view": "group-assistant"
+      },
+      "tag": "plugins-chatfolio-4-v1.0.0",
+      "asset": "Chatfolio-Group-Assistant-v1.0.0.zip",
+      "sha256": "1a1edc449fe96a98424119f5f60c4d813a12598f692a504eb943184fd21dcaa7"
+    },
+    {
+      "manifest": {
+        "schema": 4,
+        "id": "chatfolio.text-counter",
+        "name": "文本统计",
+        "version": "1.0.0",
+        "publisher": "Chatfolio",
+        "description": "在 Chatfolio 侧栏统计文本的字符和行数。",
+        "kind": "workspace-tool",
+        "sha256": "41dda5e4247d3bacd8611a888b2bd8ff4fd1020d021d38421e274a9945cf4f2c",
+        "host_api": 1,
+        "min_app_version": "4.0.0",
+        "pages": [
+          "chats",
+          "data",
+          "calendar"
+        ],
+        "capabilities": []
+      },
+      "tag": "plugins-chatfolio-4-v1.0.0",
+      "asset": "Chatfolio-Text-Counter.exe",
+      "sha256": "41dda5e4247d3bacd8611a888b2bd8ff4fd1020d021d38421e274a9945cf4f2c"
+    },
+    {
+      "manifest": {
+        "schema": 2,
+        "id": "chatfolio.file-converter",
+        "name": "格式转换",
+        "version": "1.0.0",
+        "publisher": "Chatfolio",
+        "description": "批量转换图片、视频和音频，输出另存。",
+        "kind": "desktop-tool",
+        "sha256": "ff652d93d3b0086ae68ac28213374b7c3a95ccd8f066c7bba302b7437ddea2b0"
+      },
+      "tag": "plugins-chatfolio-4-v1.0.0",
+      "asset": "Chatfolio-File-Converter.exe",
+      "sha256": "ff652d93d3b0086ae68ac28213374b7c3a95ccd8f066c7bba302b7437ddea2b0"
+    },
+    {
+      "manifest": {
+        "schema": 2,
+        "id": "chatfolio.media-downloader",
+        "name": "媒体链接下载",
+        "version": "1.0.0",
+        "publisher": "Chatfolio",
+        "description": "预览并下载 B 站公开视频和图文图片。",
+        "kind": "desktop-tool",
+        "sha256": "e81d08248a082570aa4b3b0b23f9f431e59cfccf4252a970584e82c6c4329ba6"
+      },
+      "tag": "plugins-chatfolio-4-v1.0.0",
+      "asset": "Chatfolio-Media-Downloader.exe",
+      "sha256": "e81d08248a082570aa4b3b0b23f9f431e59cfccf4252a970584e82c6c4329ba6"
+    }
+  ]
+}

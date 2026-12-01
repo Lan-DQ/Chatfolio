@@ -1,4 +1,4 @@
-"""Versioned, declarative plugins for desktop utilities."""
+"""Versioned plugins and declarations for the desktop workspace."""
 import json
 import re
 from pathlib import Path
@@ -13,7 +13,10 @@ MAX_TEXT = 100_000
 MAX_INSTALLED = 64
 HOST_API = 1
 HOST_PAGES = ('chats', 'data', 'calendar')
-PLUGIN_SCHEMAS = (1, 2, 3)
+PLUGIN_SCHEMAS = (1, 2, 3, 4)
+PROGRAM_SCHEMAS = (2, 4)
+HOST_SCHEMAS = (3, 4)
+WORKSPACE_CAPABILITIES = ('navigate', 'context', 'file-picker')
 IDENTIFIER = re.compile(r'[a-z][a-z0-9-]{1,31}(?:\.[a-z][a-z0-9-]{1,31}){0,3}')
 VERSION = re.compile(r'(?:0|[1-9][0-9]{0,3})(?:\.(?:0|[1-9][0-9]{0,3})){2}')
 OPERATIONS = {
@@ -57,12 +60,16 @@ def validate(manifest):
     if not isinstance(manifest, dict) or type(manifest.get('schema')) is not int:
         raise ValueError('工作台插件清单版本无效。')
     schema = manifest['schema']
-    if schema == 2:
+    if schema in PROGRAM_SCHEMAS:
         keys = keys - {'actions'} | {'kind', 'sha256'}
-    if schema == 3:
-        keys = keys - {'actions'} | {'host_api', 'min_app_version', 'view', 'pages'}
-        if manifest.get('view') == 'text-actions':
-            keys.add('actions')
+    if schema in HOST_SCHEMAS:
+        keys = keys - {'actions'} | {'host_api', 'min_app_version', 'pages'}
+        if schema == 3:
+            keys.add('view')
+            if manifest.get('view') == 'text-actions':
+                keys.add('actions')
+        if schema == 4 and 'capabilities' in manifest:
+            keys.add('capabilities')
     if schema not in PLUGIN_SCHEMAS or set(manifest) != keys:
         raise ValueError('工作台插件清单字段无效。')
     if not IDENTIFIER.fullmatch(_text(manifest, 'id', 131)):
@@ -71,21 +78,34 @@ def validate(manifest):
         raise ValueError('插件版本应为 x.y.z，例如 1.0.0。')
     fields = {key: _text(manifest, key, limit) for key, limit in
               [('id', 131), ('name', 48), ('version', 14), ('publisher', 48), ('description', 300)]}
-    if schema == 2:
+    if schema in PROGRAM_SCHEMAS:
         digest = _text(manifest, 'sha256', 64)
-        if manifest['kind'] != 'desktop-tool' or not re.fullmatch(r'[a-f0-9]{64}', digest):
+        kind = 'desktop-tool' if schema == 2 else 'workspace-tool'
+        if manifest['kind'] != kind or not re.fullmatch(r'[a-f0-9]{64}', digest):
             raise ValueError('独立工具清单无效。')
-        return dict(schema=2, **fields, kind='desktop-tool', sha256=digest)
-    if schema == 3:
+        fields.update(kind=kind, sha256=digest)
+        if schema == 2:
+            return dict(schema=2, **fields)
+    if schema in HOST_SCHEMAS:
         api = manifest['host_api']
         minimum = _text(manifest, 'min_app_version', 14)
-        view = _text(manifest, 'view', 32)
         pages = manifest['pages']
         if (type(api) is not int or api < 1 or not VERSION.fullmatch(minimum)
-                or not IDENTIFIER.fullmatch(view) or not isinstance(pages, list)
+                or not isinstance(pages, list)
                 or not all(page in HOST_PAGES for page in pages) or len(pages) != len(set(pages))):
             raise ValueError('插件的宿主接口或页面入口无效。')
-        fields.update(host_api=api, min_app_version=minimum, view=view, pages=pages)
+        fields.update(host_api=api, min_app_version=minimum, pages=list(pages))
+        if schema == 4:
+            caps = manifest.get('capabilities', [])
+            if (not isinstance(caps, list) or len(caps) > 16 or not all(
+                    isinstance(item, str) and IDENTIFIER.fullmatch(item) for item in caps)
+                    or len(caps) != len(set(caps))):
+                raise ValueError('插件的宿主能力声明无效。')
+            return dict(schema=4, **fields, capabilities=list(caps))
+        view = _text(manifest, 'view', 32)
+        if not IDENTIFIER.fullmatch(view):
+            raise ValueError('插件视图无效。')
+        fields['view'] = view
         if view != 'text-actions':
             return dict(schema=3, **fields)
     actions = manifest['actions']
@@ -116,8 +136,9 @@ def validate(manifest):
 
 
 def compatible(manifest):
-    return (manifest['schema'] != 3 or manifest['host_api'] == HOST_API
-            and version_number(manifest['min_app_version']) <= version_number(APP_VERSION))
+    return (manifest['schema'] not in HOST_SCHEMAS or manifest['host_api'] == HOST_API
+            and version_number(manifest['min_app_version']) <= version_number(APP_VERSION)
+            and (manifest['schema'] != 4 or set(manifest.get('capabilities', ())) <= set(WORKSPACE_CAPABILITIES)))
 
 
 def read_package(path):
@@ -133,7 +154,7 @@ def read_package(path):
             if len(raw) > MAX_MANIFEST:
                 raise ValueError('插件清单太大。')
             manifest = validate(json.loads(raw.decode('utf-8-sig')))
-            if manifest['schema'] == 2:
+            if manifest['schema'] in PROGRAM_SCHEMAS:
                 raise ValueError('独立工具请从 GitHub 插件目录安装。')
             return manifest
     except (OSError, BadZipFile, RuntimeError, UnicodeError, ValueError, RecursionError) as exc:

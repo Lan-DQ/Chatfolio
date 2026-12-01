@@ -7,9 +7,10 @@ from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QLineEdit, QM
 
 from gui.desktop_appearance import Mascot
 from gui.desktop_motion import Dropdown, SlidingChoices
+from gui.desktop_process_plugin import ProcessPluginPanel
 from gui.desktop_widgets import box, button, card, empty_layout, label, scroll
 from workspace_plugin_catalog import cached_index, check_program, download_plugin, program_path, refresh_index
-from workspace_plugins import CATALOG, PluginLibrary, compatible, read_package
+from workspace_plugins import CATALOG, PROGRAM_SCHEMAS, PluginLibrary, compatible, read_package
 
 
 def _plain(widget):
@@ -20,8 +21,10 @@ def _plain(widget):
 class PluginHost(QWidget):
     """Main-window extension slots with host-owned views and plugin lifetimes."""
 
-    def __init__(self, data_root):
+    def __init__(self, data_root, *, controller=None):
         super().__init__()
+        self.data_root = data_root
+        self.controller = controller
         self.library = PluginLibrary(data_root) if data_root is not None else None
         self.factories = {'text-actions': lambda manifest: TextActions(self.library, manifest)}
         self.bundled = []
@@ -60,7 +63,11 @@ class PluginHost(QWidget):
         return manifest.get('view', 'text-actions')
 
     def supports(self, manifest):
-        return compatible(manifest) and (manifest['schema'] == 2 or self.view_name(manifest) in self.factories)
+        if not compatible(manifest):
+            return False
+        if manifest['schema'] == 4:
+            return self.controller is not None
+        return manifest['schema'] == 2 or self.view_name(manifest) in self.factories
 
     def reload(self):
         try:
@@ -105,7 +112,10 @@ class PluginHost(QWidget):
             return False
         manifest = self._entries[identifier]
         if identifier not in self._views:
-            view = self.factories[self.view_name(manifest)](manifest)
+            if manifest['schema'] == 4:
+                view = ProcessPluginPanel(self.controller, self.data_root, manifest)
+            else:
+                view = self.factories[self.view_name(manifest)](manifest)
             self._views[identifier] = view
             self.views.addWidget(view)
         self.active_id = identifier
@@ -344,7 +354,7 @@ class PluginDialog(QDialog):
             self._discard_program(manifest)
 
     def _discard_program(self, manifest):
-        if not manifest or manifest['schema'] != 2:
+        if not manifest or manifest['schema'] not in PROGRAM_SCHEMAS:
             return
         try:
             if any(entry['manifest'].get('sha256') == manifest['sha256'] for entry in self.library.entries().values()):

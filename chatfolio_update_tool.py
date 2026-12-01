@@ -23,7 +23,7 @@ import webbrowser
 from zipfile import BadZipFile, ZipFile
 
 from workspace_updates import (LATEST_RELEASE_API, MIRROR_RELEASE_API, RELEASES_URL, REPOSITORY, UPDATE_MIRROR_BASE,
-                               release_tag_from_redirect, version_number)
+                               mirror_manifest, release_tag_from_redirect, version_number)
 
 
 RELEASE_HOSTS = {'github.com', 'api.github.com', 'release-assets.githubusercontent.com',
@@ -148,10 +148,7 @@ def delta_name(tag, current):
 
 def mirror_release():
     with release_get(MIRROR_RELEASE_API, timeout=12, follow=False) as response:
-        manifest = json.loads(response.read(64 * 1024))
-    tag = manifest['tag_name']
-    version_number(tag)
-    return manifest
+        return mirror_manifest(response.read(64 * 1024))
 
 
 def mirror_asset(manifest, name):

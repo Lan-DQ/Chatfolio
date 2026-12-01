@@ -9,15 +9,17 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, getproxies
 
-from workspace_plugins import MAX_MANIFEST, PLUGIN_SCHEMAS, read_package, validate
+from workspace_plugins import MAX_MANIFEST, PLUGIN_SCHEMAS, PROGRAM_SCHEMAS, read_package, validate
+from workspace_updates import REPOSITORY
 
-REPO = 'Lan-DQ/WeChatExportPlus'
+REPO = REPOSITORY
 INDEX_URL = f'https://api.github.com/repos/{REPO}/contents/plugin-catalog.json?ref=main'
 RAW_INDEX_URL = f'https://raw.githubusercontent.com/{REPO}/main/plugin-catalog.json'
 RELEASE_URL = f'https://github.com/{REPO}/releases/download'
 RELEASE_API = f'https://api.github.com/repos/{REPO}/releases'
 MAX_INDEX = 256 * 1024
 MAX_PROGRAM = 512 * 1024 * 1024
+CACHE_FILE = 'plugin-catalog-cache-chatfolio.json'
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,119}')
 
 
@@ -69,11 +71,12 @@ def parse_index(raw):
                 continue
             manifest = validate(manifest)
             tag, filename, digest = item['tag'], item['asset'], item['sha256']
-            suffix = '.exe' if manifest['schema'] == 2 else '.zip'
+            executable = manifest['schema'] in PROGRAM_SCHEMAS
+            suffix = '.exe' if executable else '.zip'
             if (not isinstance(tag, str) or not NAME.fullmatch(tag)
                     or not isinstance(filename, str) or not NAME.fullmatch(filename) or not filename.endswith(suffix)
                     or not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest)
-                    or manifest['schema'] == 2 and manifest['sha256'] != digest
+                    or executable and manifest['sha256'] != digest
                     or manifest['id'] in entries):
                 raise ValueError
             entries[manifest['id']] = dict(manifest=manifest, tag=tag, asset=filename, sha256=digest)
@@ -83,7 +86,7 @@ def parse_index(raw):
 
 
 def cached_index(data_root):
-    path = Path(data_root) / 'plugin-catalog-cache.json'
+    path = Path(data_root) / CACHE_FILE
     try:
         with path.open('rb') as stream:
             return parse_index(stream.read(MAX_INDEX + 1))
@@ -116,7 +119,7 @@ def refresh_index(data_root, *, opener=None):
         with NamedTemporaryFile(dir=root, delete=False) as stream:
             temp = Path(stream.name)
             stream.write(raw)
-        temp.replace(root / 'plugin-catalog-cache.json')
+        temp.replace(root / CACHE_FILE)
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
@@ -166,7 +169,7 @@ def _asset_api_url(opener, item, download_url):
 def download_plugin(data_root, item, *, opener=None):
     opener = opener or _open
     manifest = item['manifest']
-    program = manifest['schema'] == 2
+    program = manifest['schema'] in PROGRAM_SCHEMAS
     limit = MAX_PROGRAM if program else 2 * MAX_MANIFEST
     root = Path(data_root) / 'plugin-tools'
     root.mkdir(parents=True, exist_ok=True)

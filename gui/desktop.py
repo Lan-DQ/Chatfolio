@@ -94,7 +94,7 @@ class MainWindow(QMainWindow):
         self.stacks.addWidget(self.data_page)
         self.calendar = CalendarPage(self)
         self.stacks.addWidget(self.calendar)
-        self.plugin_host = PluginHost(getattr(service, 'data_root', None))
+        self.plugin_host = PluginHost(getattr(service, 'data_root', None), controller=self)
         self.assistant_manifest = None
         assistant = bundled_assistant() if self.plugin_host.library is not None else None
         if assistant:
@@ -570,6 +570,11 @@ class MainWindow(QMainWindow):
                 self.show_profile()
             elif target == 'plugins':
                 self.show_plugins()
+            elif target == 'assistant':
+                if self.assistant_manifest:
+                    self.open_assistant()
+                else:
+                    self.notice('这个构建没有附带群聊助手。', True)
             else:
                 self.show_page({'chats': 0, 'tracking': 1, 'archive': 1, 'calendar': 2}[target])
                 if target in ('tracking', 'archive'):

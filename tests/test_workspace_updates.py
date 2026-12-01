@@ -6,7 +6,7 @@ from time import monotonic
 
 import pytest
 
-from workspace_updates import release_update
+from workspace_updates import REPOSITORY, release_update
 
 
 @pytest.mark.parametrize(('tag', 'fields', 'expected'), [
@@ -38,7 +38,7 @@ def test_background_update_and_manual_status_use_same_release(monkeypatch, tmp_p
     monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
     app = QApplication.instance() or QApplication([])
     calls = []
-    response = {'status': 200, 'redirect': None, 'mirror': False}
+    response = {'status': 200, 'redirect': None, 'mirror': None}
 
     class Feed(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -48,7 +48,7 @@ def test_background_update_and_manual_status_use_same_release(monkeypatch, tmp_p
                 self.send_response(200 if response['mirror'] else 503)
                 self.end_headers()
                 if response['mirror']:
-                    self.wfile.write(b'{"tag_name":"v999.4.0"}')
+                    self.wfile.write(json.dumps({'tag_name': 'v999.4.0', 'repository': response['mirror']}).encode())
                 return
             is_fallback = self.path == '/fallback'
             target = response['redirect'] if is_fallback else None
@@ -108,7 +108,7 @@ def test_background_update_and_manual_status_use_same_release(monkeypatch, tmp_p
         dialog.check_again.click()
         wait(lambda: window.update_checker.reply is None)
         assert 'v999.2.2' in window.update_button.toolTip()
-        response['redirect'] = 'https://example.test/Lan-DQ/WeChatExportPlus/releases/tag/v999.3.0'
+        response['redirect'] = desktop_updates.RELEASES_URL.replace('github.com', 'example.test') + '/tag/v999.3.0'
         dialog.check_again.click()
         wait(lambda: window.update_checker.reply is None)
         assert window.update_checker.tag == 'v999.2.2'
@@ -119,7 +119,12 @@ def test_background_update_and_manual_status_use_same_release(monkeypatch, tmp_p
         wait(lambda: window.update_checker.reply is None)
         assert window.update_button.text().strip() == '软件更新'
         assert dialog.open_release.isHidden()
-        response['mirror'] = True
+        response['mirror'] = 'Lan-DQ/WeChatExportPlus'
+        dialog.check_again.click()
+        wait(lambda: window.update_checker.reply is None)
+        assert window.update_checker.tag is None
+        assert dialog.install_button.isHidden()
+        response['mirror'] = REPOSITORY
         dialog.check_again.click()
         wait(lambda: window.update_checker.reply is None)
         assert window.update_checker.tag == 'v999.4.0'

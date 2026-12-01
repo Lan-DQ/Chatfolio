@@ -16,7 +16,7 @@ APP = f'Chatfolio-v{APP_VERSION}'
 PORTABLE = f'{APP}-win64.zip'
 SETUP = f'{APP}-Setup'
 PROGRAM = {'Chatfolio.exe', '_internal', 'dll', 'exporters', 'resources', 'runtime', 'scripts'}
-PRIVATE_NAMES = {'settings.json', 'channel-credentials.json', 'plugins.json', 'plugin-catalog-cache.json', 'service.lock'}
+PRIVATE_NAMES = {'settings.json', 'channel-credentials.json', 'plugins.json', 'service.lock'}
 
 
 def digest(path):
@@ -38,7 +38,7 @@ def package(root, destination):
             continue
         name = item.name.casefold()
         if (relative.parts[0] not in PROGRAM or name in PRIVATE_NAMES
-                or name.startswith('.env') or '.token' in name
+                or name.startswith(('.env', 'plugin-catalog-cache')) or '.token' in name
                 or name.endswith(('.db', '.sqlite', '.sqlite3', '-wal', '-shm', '.jsonl'))):
             raise ValueError(f'Unexpected file in release: {relative}')
         files.append((item, relative.as_posix()))

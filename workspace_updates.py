@@ -4,7 +4,7 @@ import re
 from urllib.parse import urlsplit
 
 APP_VERSION = '4.0.0'
-REPOSITORY = 'Lan-DQ/WeChatExportPlus'
+REPOSITORY = 'Lan-DQ/Chatfolio'
 RELEASES_URL = f'https://github.com/{REPOSITORY}/releases'
 LATEST_RELEASE_API = f'https://api.github.com/repos/{REPOSITORY}/releases/latest'
 UPDATE_MIRROR_BASE = 'https://lovewutul.cn/chatfolio/releases'
@@ -31,6 +31,15 @@ def release_update(payload, current=APP_VERSION):
 
 def newer_release(tag, current=APP_VERSION):
     return tag if version_number(tag) > version_number(current) else None
+
+
+def mirror_manifest(payload):
+    release = json.loads(payload)
+    if (not isinstance(release, dict) or release.get('repository') != REPOSITORY
+            or release.get('draft') or release.get('prerelease')):
+        raise ValueError('备用服务器没有当前发布仓库的正式版本。')
+    version_number(release.get('tag_name'))
+    return release
 
 
 def release_tag_from_redirect(address):

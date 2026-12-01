@@ -7,11 +7,11 @@
 - **日程**里有月历、待定和变更记录。想复核时随时可以打开原文。
 - **插件中心**里可以装文本整理、格式转换和链接下载工具。
 
-链接下载已实测 B 站公开视频和图文图片。抖音会受平台登录条件影响，快手适配还在验证。
+链接下载已实测 B 站公开视频和图文图片。抖音会受平台登录条件影响，快手适配还在验证。插件也能带自己的表单和操作，在 Chatfolio 右栏直接使用。
 
 ## 下载和更新
 
-第一次安装可以选目录。已经用过 3.x 的，在「软件更新」里检查，按提示覆盖原安装。原来的日程、设置和插件会随安装保留。[下载 Windows 版](https://github.com/Lan-DQ/WeChatExportPlus/releases/latest)
+第一次安装可以选目录。已经用过 3.x 的，在「软件更新」里检查，按提示覆盖原安装。原来的日程、设置和插件会随安装保留。[下载 Windows 版](https://github.com/Lan-DQ/Chatfolio/releases/latest)
 
 先从左下角「微信连接」连到自己的账号。要使用助手或自动分析，再到「AI 与接口」选一个第三方账号或 API。软件里的「使用指南」有每一步的操作方法。
 
@@ -29,4 +29,4 @@ python build_dist_plus.py --kernel "<内核组件目录>" --out dist/Chatfolio
 python build_release_artifacts.py dist/Chatfolio --out dist
 ```
 
-源码在本仓库维护。程序更新和插件目录由原发布仓库提供，旧客户端也能继续使用。微信读取组件源自 WeChat Export Tool。[原发布仓库](https://github.com/Lan-DQ/WeChatExportPlus) · [插件接口](docs/plugin-host.md) · [上游项目](https://github.com/Ray0612/WeChat-Export-Tool) · [许可证](LICENSE-upstream-GPLv3)
+从 4.0 起，源码、正式更新和插件目录都在这里。3.x 会从原仓库收到一次过渡更新，升到 4.0 后自动改走这里。微信读取组件源自 WeChat Export Tool。[原发布仓库](https://github.com/Lan-DQ/WeChatExportPlus) · [插件接口](docs/plugin-host.md) · [上游项目](https://github.com/Ray0612/WeChat-Export-Tool) · [许可证](LICENSE-upstream-GPLv3)
