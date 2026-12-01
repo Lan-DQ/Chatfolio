@@ -1,18 +1,21 @@
 import calendar
 import re
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Callable
 from unicodedata import normalize
 
-from PySide6.QtCore import QDate, Qt, QUrl
+from PySide6.QtCore import QDate, QEvent, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup, QDateEdit, QDialog, QFormLayout, QFrame, QGridLayout, QLineEdit,
-    QSplitter, QStackedWidget, QTextEdit, QWidget,
+    QScrollArea, QSplitter, QStackedWidget, QTextEdit, QWidget,
 )
 
 from gui.desktop_appearance import illustrated_theme, palette, theme_key
+from gui.desktop_ai_guidance import GuideOverlay
 from gui.desktop_stationery import EventPaper, JOURNAL_ART_THEMES, JournalFigure, JournalHeader, JournalTabs, StickerButton
 from gui.desktop_style import icon
 from gui.desktop_motion import Dropdown
@@ -109,12 +112,13 @@ class ClockInput(QLineEdit):
 
 
 class EventDialog(QDialog):
-    def __init__(self, parent, fields, day):
+    def __init__(self, parent, fields, day, *, guide=None):
         super().__init__(parent)
         self.setWindowTitle("编辑日程" if fields else "新建事项")
-        self.resize(455, 420)
+        gutter = 225 if guide is not None else 0
+        self.resize(455 + gutter, 420)
         self.fields = fields or {}
-        layout = box(self, margins=(23, 20, 23, 20), spacing=13)
+        layout = box(self, margins=(23, 20, 23 + gutter, 20), spacing=13)
         layout.addWidget(label(self.windowTitle(), "large"))
         form = QFormLayout()
         form.setSpacing(12)
@@ -147,8 +151,13 @@ class EventDialog(QDialog):
         row = box(horizontal=True)
         row.addStretch()
         row.addWidget(button("取消", self.reject, "quiet"))
-        row.addWidget(button("保存", self._save, "primary"))
+        self.save_button = button("保存", self._save, "primary")
+        row.addWidget(self.save_button)
         layout.addLayout(row)
+        if guide is not None:
+            self.event_guide = EventFormGuide(self, guide, gutter)
+            layout.insertWidget(1, self.event_guide)
+            QTimer.singleShot(0, self, self.event_guide.show_step)
 
     def _save(self):
         try:
@@ -167,16 +176,174 @@ class EventDialog(QDialog):
         }
 
 
+class EventFormGuide(QFrame):
+    def __init__(self, dialog, report, gutter):
+        super().__init__(dialog)
+        self.dialog = dialog
+        self.report = report
+        self.index = 0
+        self._shown_step = 0
+        self.steps = (
+            (dialog.name, '填好标题后按回车或离开标题框。作业、报名到期等可以选择「截止任务」。'),
+            (dialog.day, '选择一个日期会自动继续。沿用当前日期时，可以按回车。'),
+            (dialog.hour, '输入四位数字，例如 0930。没有具体时间时，留空按 Tab 或回车即可。'),
+            (dialog.save_button, '可以补充地点和备注。核对无误后，点「保存」写入月历。'),
+        )
+        self.overlay = GuideOverlay(dialog, keep_during_input=True, right_gutter=gutter)
+        layout = box(self, margins=(0, 0, 0, 3), spacing=4)
+        self.instruction = label('', 'heroSub', True)
+        self.instruction.setAccessibleName('新建事项当前引导步骤')
+        layout.addWidget(self.instruction)
+        controls = box(horizontal=True, spacing=4)
+        self.back = button('上一步', lambda: self.move(-1), 'quiet')
+        self.next = button('下一步', lambda: self.move(1), 'chip')
+        controls.addWidget(self.back)
+        controls.addWidget(self.next)
+        controls.addStretch()
+        controls.addWidget(button('收起指引', self.dismiss, 'quiet'))
+        layout.addLayout(controls)
+
+        dialog.name.editingFinished.connect(self._title_committed)
+        dialog.day.setKeyboardTracking(False)
+        calendar = dialog.day.calendarWidget()
+        dialog.day.dateChanged.connect(lambda _: self._date_committed() if not calendar.isVisible() else None)
+        calendar.clicked.connect(self._date_committed)
+        calendar.activated.connect(self._date_committed)
+        dialog.hour.textEdited.connect(self._time_edited)
+        self._date_editor = dialog.day.lineEdit()
+        for widget in (dialog.name, dialog.day, self._date_editor, dialog.hour):
+            widget.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if self.isVisible() and event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if watched is self.dialog.name:
+                    if self.dialog.name.text().strip():
+                        self._title_committed()
+                    elif self.index == 0:
+                        self._invalid_step('请先填一个标题。')
+                elif watched in (self.dialog.day, self._date_editor):
+                    if self._valid_date_input():
+                        self.dialog.day.interpretText()
+                        self._date_committed()
+                    elif self.index == 1:
+                        self._invalid_step('日期无效。请从日历选一天，或输入有效日期。')
+                elif watched is self.dialog.hour:
+                    if self.dialog.hour.value():
+                        self._time_edited()
+                        if self.index == 2 and not self._valid_time():
+                            self._invalid_step('时间不完整或无效。请输入四位数字，例如 0930，或清空后跳过。')
+                    else:
+                        self._complete_step(2)
+                # Enter in a form field must not activate the default Save button.
+                return True
+            if watched is self.dialog.hour and key == Qt.Key.Key_Tab and not self.dialog.hour.value():
+                self._complete_step(2)
+        return super().eventFilter(watched, event)
+
+    def _title_committed(self):
+        if self.dialog.name.text().strip():
+            self._complete_step(0)
+
+    def _date_committed(self, *_):
+        if self.dialog.day.date().isValid():
+            self._complete_step(1)
+
+    def _valid_date_input(self):
+        # QDateEdit may keep the previous valid value while the editor holds an incomplete date.
+        day = QDate.fromString(self._date_editor.text(), 'yyyy-MM-dd')
+        return day.isValid() and self.dialog.day.minimumDate() <= day <= self.dialog.day.maximumDate()
+
+    def _time_edited(self, *_):
+        if self._valid_time():
+            self._complete_step(2)
+
+    def _valid_time(self):
+        return bool(re.fullmatch(r'(?:(?:[01]\d|2[0-3]):[0-5]\d|24:00)', self.dialog.hour.value()))
+
+    def _complete_step(self, index):
+        if self.index != index or not self.isVisible():
+            return
+        shown_step = self._shown_step
+
+        def advance():
+            if not self.isVisible() or shown_step != self._shown_step:
+                return
+            field = self.steps[index][0]
+            focus = self.dialog.focusWidget()
+            focus_next = index < 2 and (focus is field or focus is None or field.isAncestorOf(focus))
+            self.index += 1
+            self.show_step(focus=focus_next)
+
+        QTimer.singleShot(0, self, advance)
+
+    def move(self, change):
+        if change > 0:
+            if self.index == 0 and not self.dialog.name.text().strip():
+                self._invalid_step('请先填一个标题。')
+                return
+            if self.index == 1 and not self._valid_date_input():
+                self._invalid_step('日期无效。请从日历选一天，或输入有效日期。')
+                return
+            if self.index == 2 and self.dialog.hour.value() and not self._valid_time():
+                self._invalid_step('时间不完整或无效。请输入四位数字，例如 0930，或清空后跳过。')
+                return
+        self.index = max(0, min(self.index + change, len(self.steps) - 1))
+        self.show_step()
+
+    def _invalid_step(self, message):
+        self._shown_step += 1
+        target = self.steps[self.index][0]
+        caption = f'第 {self.index + 2} / 5 步 · {message}'
+        self.instruction.setText(caption)
+        self.overlay.point_to(target, caption)
+        target.setFocus()
+        self.report('form', caption)
+
+    def show_step(self, *, focus=True):
+        self._shown_step += 1
+        target, instruction = self.steps[self.index]
+        prefix = f'第 {self.index + 2} / 5 步'
+        self.instruction.setText(f'{prefix} · {instruction}')
+        self.back.setEnabled(self.index > 0)
+        self.next.setVisible(self.index + 1 < len(self.steps))
+        self.overlay.point_to(target, f'{prefix} · {instruction}')
+        if focus:
+            target.setFocus()
+        self.report('form', self.instruction.text())
+
+    def dismiss(self):
+        self.overlay.clear()
+        self.hide()
+        self.report('form', '已收起表单指引，可继续填写。保存前不会写入月历。')
+
+
+@dataclass(slots=True)
+class PendingGuide:
+    report: Callable[[str, str], None]
+    hint: str
+    item_id: str = ''
+    stage: str = 'waiting'
+    message: str = ''
+
+
 class CalendarPage(QWidget):
+    day_picked = Signal()
+    event_saved = Signal()
+
     def __init__(self, app):
         super().__init__()
         self.app = app
+        self.create_event_guide = None
         self.service = app.service
         self.day = date.today()
         self.month = self.day.replace(day=1)
         self.events = []
         self.pending_rows = []
         self.pending_cards = {}
+        self.pending_controls = {}
+        self.pending_guide = None
         self.pending_busy = set()
         self.pending_inflight = set()
         self.selected_id = None
@@ -461,7 +628,12 @@ class CalendarPage(QWidget):
                     frame.style().polish(frame)
             self._paint_detail()
 
+    def _pick_day(self, day, event=None):
+        self.select_day(day, event)
+        self.day_picked.emit()
+
     def reset(self):
+        self.stop_pending_guide()
         self.events = []
         self.pending_rows = []
         self.selected_id = None
@@ -584,9 +756,9 @@ class CalendarPage(QWidget):
             frame.setProperty("other", day.month != self.month.month)
             frame.setProperty("today", day == date.today())
             frame.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
-            frame.mouseReleaseEvent = lambda event, picked=day: self.select_day(picked) if event.button() == Qt.MouseButton.LeftButton else None
+            frame.mouseReleaseEvent = lambda event, picked=day: self._pick_day(picked) if event.button() == Qt.MouseButton.LeftButton else None
             self.day_cells[day] = frame
-            date_button = button(str(day.day), lambda _, picked=day: self.select_day(picked), "dateButton")
+            date_button = button(str(day.day), lambda _, picked=day: self._pick_day(picked), "dateButton")
             date_button.setProperty("today", day == date.today())
             date_button.setProperty("weekend", day.weekday() >= 5)
             date_button.setProperty("other", day.month != self.month.month)
@@ -600,7 +772,7 @@ class CalendarPage(QWidget):
                     display = f"✓ {display}"
                 elif item.get("kind") == "deadline":
                     display = f"• {display}"
-                chip = ElidedButton(display, lambda _, d=day, e=item: self.select_day(d, e), "eventChip")
+                chip = ElidedButton(display, lambda _, d=day, e=item: self._pick_day(d, e), "eventChip")
                 chip.setAccessibleName(title)
                 chip.setToolTip(" · ".join(filter(None, (title, event_time_text(item)))))
                 chip.setProperty("deadline", item.get("kind") == "deadline")
@@ -608,7 +780,7 @@ class CalendarPage(QWidget):
                 chip.setProperty("overdue", deadline_marker(item, day) == "截止" and due_group(item) == "overdue")
                 inside.addWidget(chip)
             if len(items) > 2:
-                chip = button(f"还有 {len(items)-2} 项", lambda _, d=day: self.select_day(d), "eventChip")
+                chip = button(f"还有 {len(items)-2} 项", lambda _, d=day: self._pick_day(d), "eventChip")
                 chip.setProperty("more", True)
                 inside.addWidget(chip)
             inside.addStretch()
@@ -743,20 +915,31 @@ class CalendarPage(QWidget):
             row['id'], action, expected_account=account))
 
     def edit(self, row=None):
-        dialog = EventDialog(self, row, self.day)
+        guide = self.create_event_guide if row is None else None
+        if guide is not None:
+            self.create_event_guide = None
+        dialog = EventDialog(self, row, self.day, guide=guide)
         if dialog.exec() != QDialog.DialogCode.Accepted:
+            dialog.deleteLater()
+            if guide is not None:
+                guide('cancelled', '已关闭表单，本次没有创建事项。')
             return
         fields = dialog.values()
+        dialog.deleteLater()
         event_id = row.get("id") if row else None
         if row and row.get("version"):
             fields["version"] = row["version"]
+        if guide is not None:
+            guide('saving', '正在保存到月历…')
         self._write_calendar('保存事项', event_id, lambda account: self.service.save_event(
-            fields, event_id, expected_account=account), select=True)
+            fields, event_id, expected_account=account), select=True, guide=guide)
 
-    def _write_calendar(self, caption, event_id, write, *, select=False):
+    def _write_calendar(self, caption, event_id, write, *, select=False, guide=None):
         account = self.app.account_id()
         key = (account, event_id)
         if key in self.event_writes:
+            if guide is not None:
+                guide('failed', '已有事项正在保存。稍后可以重新打开表单重试。')
             return
         previous_day, previous_selection = self.day, self.selected_id
         self.event_writes.add(key)
@@ -766,6 +949,9 @@ class CalendarPage(QWidget):
         def changed(updated):
             self.event_writes.discard(key)
             if account != self.app.account_id():
+                return
+            if guide is not None and (not isinstance(updated, dict) or not updated.get('id')):
+                failed('没有收到日程保存结果。请在月历核对后再试。')
                 return
             self._write_revision += 1
             if isinstance(updated, dict):
@@ -780,6 +966,11 @@ class CalendarPage(QWidget):
                 elif self.selected_id == identifier:
                     self.selected_id = None
                 self._paint_month()
+                if guide is not None:
+                    time = f" {updated['time']}" if updated.get('time') else ''
+                    guide('saved', f"已保存「{updated['title']}」到 {updated['date']}{time} 的月历。")
+                if select and updated['status'] in {'active', 'completed'}:
+                    self.event_saved.emit()
             self.reload()
 
         def failed(error):
@@ -788,15 +979,20 @@ class CalendarPage(QWidget):
                 self._calendar_error = (event_id, f"{caption}失败 · {error}")
                 self._paint_detail()
                 self.reload()
+                if guide is not None:
+                    guide('failed', f'保存失败 · {error}')
 
         if not self.app.run(caption, lambda: write(account), changed,
                             f'calendar-write:{account}:{event_id or "new"}', failed):
             self.event_writes.discard(key)
             self._paint_detail()
+            if guide is not None:
+                guide('failed', '当前无法开始保存，请稍后重试。')
 
     def _paint_pending(self, rows):
         empty_layout(self.pending_list)
         self.pending_cards.clear()
+        self.pending_controls.clear()
         present = [row for row in rows if row.get("status", "pending") in {"open", "pending", "new"}]
         intro, lead = card("intro")
         lead.addWidget(label("待你确认的事项", "large"))
@@ -817,6 +1013,7 @@ class CalendarPage(QWidget):
         for row in present:
             frame, layout = card()
             self.pending_cards[row["id"]] = frame
+            controls = self.pending_controls[row["id"]] = {}
             needs_eligibility = row.get("profile_key") in ELIGIBILITY_QUESTIONS and row.get("eligibility") is not True
             questions = row.get("profile_questions") or []
             unanswered = [item for item in questions if not item.get("answer")]
@@ -889,45 +1086,151 @@ class CalendarPage(QWidget):
             layout.addWidget(label(caption, "small", True))
             if not ready and not cancellation and not choices:
                 layout.addWidget(label(row.get('default_reason') or '核对到足够依据后可采用默认方案。', 'small', True))
-            for _, text, choice in choices:
-                option = button(text, lambda _, r=row, c=choice: self._resolve(r, "accept", c), "chip")
-                layout.addWidget(option, alignment=Qt.AlignmentFlag.AlignLeft)
+            if choices:
+                choice_list = controls['choices'] = QWidget()
+                choices_layout = box(choice_list, spacing=4)
+                for _, text, choice in choices:
+                    option = button(text, lambda _, r=row, c=choice: self._resolve(r, "accept", c), "chip")
+                    choices_layout.addWidget(option, alignment=Qt.AlignmentFlag.AlignLeft)
+                layout.addWidget(choice_list)
             actions = box(horizontal=True)
-            actions.addWidget(button("查看依据", lambda _, r=row: self.open_pending_evidence(r), "quiet", "link"))
+            controls['evidence'] = button("查看依据", lambda _, r=row: self.open_pending_evidence(r), "quiet", "link")
+            actions.addWidget(controls['evidence'])
             if hasattr(self.service, "review_pending"):
                 if row.get("image_review"):
                     actions.addWidget(button("重读图片", lambda _, r=row: self._review_pending(r, True), "quiet"))
                 elif generic_answer_saved or (questions and not unanswered and not ready and not choices):
                     actions.addWidget(button("重新核对", lambda _, r=row: self._review_pending(r), "quiet"))
             actions.addStretch()
-            actions.addWidget(button("保留原日程" if cancellation else "不加入日程",
-                                     lambda _, r=row: self._resolve(r, "ignore"), "quiet"))
+            controls['ignore'] = button("保留原日程" if cancellation else "不加入日程",
+                                        lambda _, r=row: self._resolve(r, "ignore"), "quiet")
+            actions.addWidget(controls['ignore'])
             if not cancellation:
-                actions.addWidget(button("编辑后修改" if row.get("event_id") else "编辑后加入",
-                                         lambda _, r=row: self._edit_pending(r)))
+                controls['edit'] = button("编辑后修改" if row.get("event_id") else "编辑后加入",
+                                          lambda _, r=row: self._edit_pending(r))
+                actions.addWidget(controls['edit'])
             visible_questions = [item for item in unanswered if item.get("primary", primary)]
             if visible_questions:
                 title = f"回答 {len(visible_questions)} 个问题" if len(visible_questions) > 1 else "回答并保存画像"
-                actions.addWidget(button(title, lambda _, r=row, q=visible_questions: self._answer_pending(r, q),
-                                         "primary" if not ready else ""))
+                controls['answer'] = button(title, lambda _, r=row, q=visible_questions: self._answer_pending(r, q),
+                                            "primary" if not ready else "")
+                actions.addWidget(controls['answer'])
             elif not questions and needs_eligibility and primary:
+                controls['eligibility'] = frame
                 for answer in ("是", "不是"):
                     actions.addWidget(button(answer, lambda _, r=row, a=answer: self._resolve(r, "answer", {"answer": a})))
             elif not questions and primary and (generic_question or (question and needs_profile)):
                 answer_caption = ("回答并保存画像" if row.get("profile_key") else
                                   "修改答复" if generic_answer_saved else "回答问题")
-                actions.addWidget(button(answer_caption, lambda _, r=row: self._answer_pending(r)))
+                controls['answer'] = button(answer_caption, lambda _, r=row: self._answer_pending(r))
+                actions.addWidget(controls['answer'])
             if cancellation:
                 confirm = button("确认取消原日程", lambda _, r=row: self._resolve(r, "confirm"), "danger")
                 confirm.setEnabled(not unanswered and not needs_eligibility)
+                controls['cancellation'] = frame
                 actions.addWidget(confirm)
             elif ready:
-                actions.addWidget(button("采用默认方案", lambda _, r=row: self._resolve(r, "accept"), "primary"))
+                controls['default'] = button("采用默认方案", lambda _, r=row: self._resolve(r, "accept"), "primary")
+                actions.addWidget(controls['default'])
             layout.addLayout(actions)
             self.pending_list.addWidget(frame)
             if row['id'] in self.pending_busy:
                 frame.hide()
         self.pending_list.addStretch()
+        self._show_pending_guide(present)
+
+    def start_pending_guide(self, report, hint=''):
+        self.stop_pending_guide()
+        self.pending_guide = PendingGuide(report, hint.strip())
+        self._pending_feedback('waiting', '正在打开待定并读取当前事项。')
+        self._show(1, load=False)
+        self.app.show_page(2)
+
+    def stop_pending_guide(self):
+        if self.pending_guide is not None:
+            self.pending_guide = None
+            self.app.ui_guidance.clear()
+
+    def _pending_feedback(self, stage, message):
+        guide = self.pending_guide
+        if guide and (guide.stage, guide.message) != (stage, message):
+            guide.stage, guide.message = stage, message
+            guide.report(stage, message)
+
+    def _pending_pointer(self, target, caption):
+        if target is None:
+            return
+        guide = self.pending_guide
+        stage = guide.stage
+
+        def point():
+            if self.pending_guide is not guide or guide.stage != stage or not target.isVisible():
+                return
+            owner = target.parentWidget()
+            while owner:
+                if isinstance(owner, QScrollArea):
+                    owner.ensureWidgetVisible(target, 16, 16)
+                owner = owner.parentWidget()
+            guidance = self.app.ui_guidance
+            guidance.clear()
+            guidance.overlay.point_to(target, caption)
+
+        # Pending cards are rebuilt from a fresh result and Qt lays them out after the callback.
+        QTimer.singleShot(0, target, point)
+
+    def _show_pending_guide(self, present):
+        guide = self.pending_guide
+        if not guide or not self.isVisible() or self.body.currentIndex() != 1:
+            return
+        if guide.stage in ('answering', 'saving', 'closed', 'reviewing'):
+            return
+        if guide.item_id:
+            target = next((row for row in present if row['id'] == guide.item_id), None)
+            if target is None:
+                self.app.ui_guidance.clear()
+                self._pending_feedback('closed', '这条事项已不在待定列表。可以在月历或变更记录核对结果。')
+                return
+        elif guide.hint:
+            matches = [row for row in present if guide.hint.casefold() in (row.get('title') or '').casefold()]
+            if len(matches) != 1:
+                self._pending_feedback('waiting', '有多条待定符合这个名称，请在要处理的卡片点「查看依据」。' if matches
+                                       else '未找到这个待定事项，请检查标题。原有日程不会改变。')
+                return
+            target = matches[0]
+        elif present:
+            target = present[0]
+        else:
+            self._pending_feedback('waiting', '目前没有待定事项。将来有缺少日期或资格的通知时，可在这里核对。')
+            return
+        controls = self.pending_controls[target['id']]
+        if guide.stage in ('waiting', 'evidence'):
+            caption = '第 1 / 3 步 · 点击「查看依据」核对通知原文。你也可以点另一张待定卡的「查看依据」。'
+            self._pending_feedback('evidence', caption)
+            self._pending_pointer(controls['evidence'], caption)
+        elif guide.stage == 'missing':
+            self._pending_pointer(controls['evidence'], guide.message)
+        elif guide.stage in ('error', 'answer_saved'):
+            self._pending_retry_pointer(controls, guide.message)
+        elif guide.stage == 'decision':
+            self._guide_pending_decision(controls)
+
+    def _pending_retry_pointer(self, controls, message):
+        target = next(controls[kind] for kind in ('answer', 'choices', 'default', 'edit', 'evidence') if kind in controls)
+        self._pending_pointer(target, message)
+
+    def _guide_pending_decision(self, controls):
+        for kind, detail in (
+                ('answer', '通知还取决于你的回答。点击这里输入你确认知道的信息。不确定时可以先保留待定。'),
+                ('eligibility', '通知还取决于你的资格。请按实际情况选择「是」或「不是」，不确定时可以先保留待定。'),
+                ('choices', '这里有多个方案。核对日期和地点后，由你选择符合原通知的一项。'),
+                ('cancellation', '核对是否确实取消。只有确定后才点「确认取消原日程」，也可以保留原日程。'),
+                ('default', '请核对默认日期、时间和地点。确认匹配时，点「采用默认方案」。'),
+                ('edit', '目前没有可直接采用的方案。仅在你确定日期或时间时手动编辑；不确定时可以先保留待定。')):
+            if target := controls.get(kind):
+                caption = f'第 2 / 3 步 · {detail}'
+                self._pending_feedback('decision', caption)
+                self._pending_pointer(target, caption)
+                return
 
     def _update_pending_count(self):
         count = sum(row.get("status", "pending") in {"open", "pending", "new"}
@@ -939,8 +1242,14 @@ class CalendarPage(QWidget):
             (event for event in self.events if event["id"] == row.get("event_id")), {})
         fields = {"title": row.get("title", ""), **existing, **(row.get("fields") or {})}
         dialog = EventDialog(self, fields, self.day)
+        guide = self._pending_observer(row['id'])
+        if guide:
+            self._pending_feedback('answering', '请按你掌握的通知填写并核对日期和时间，点击保存后才会提交。')
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._resolve(row, "edit", dialog.values())
+        elif guide is self.pending_guide and guide:
+            self._pending_cancelled(row['id'], '已关闭编辑，原待定保留。可以回来看依据或选择方案。')
+        dialog.deleteLater()
 
     def _answer_pending(self, row, questions=()):
         dialog = QDialog(self)
@@ -1003,22 +1312,44 @@ class CalendarPage(QWidget):
         actions.addWidget(send)
         outer.addLayout(actions)
         next(iter(inputs.values())).setFocus()
+        guide = self._pending_observer(row['id'])
+        if guide:
+            self._pending_feedback('answering', '请填写你确认知道的答复。仍不确定时，可以点「稍后」保留待定。')
         if dialog.exec() == QDialog.DialogCode.Accepted:
             answers = {key: text for key, reply in inputs.items() if (text := reply.text().strip())}
-            fields = {"answers": answers} if questions else {"answer": answers[None]}
-            self._resolve(row, "answer", fields)
+            if answers:
+                fields = {"answers": answers} if questions else {"answer": answers[None]}
+                self._resolve(row, "answer", fields)
+        elif guide is self.pending_guide and guide:
+            self._pending_cancelled(row['id'], '未提交答复，原待定保留。')
+        dialog.deleteLater()
+
+    def _pending_observer(self, identifier):
+        guide = self.pending_guide
+        if guide and guide.item_id == identifier and guide.stage != 'closed':
+            return guide
+        return None
+
+    def _pending_cancelled(self, identifier, message):
+        self._pending_feedback('error', message)
+        if controls := self.pending_controls.get(identifier):
+            self._pending_retry_pointer(controls, message)
 
     def _resolve(self, row, action, fields=None):
         identifier = row["id"]
         account = self.app.account_id()
         if identifier in self.pending_inflight:
             return
+        guide = self._pending_observer(identifier)
         self.pending_inflight.add(identifier)
         if action != "answer":
             self.pending_busy.add(identifier)
             if frame := self.pending_cards.get(identifier):
                 frame.hide()
         self._update_pending_count()
+        if guide:
+            self.app.ui_guidance.clear()
+            self._pending_feedback('saving', '第 3 / 3 步 · 正在保存你的选择。')
 
         def write():
             if account != self.app.account_id():
@@ -1034,6 +1365,8 @@ class CalendarPage(QWidget):
                 return
             if action == "answer":
                 self.app.notice("答复已保存")
+                if guide is self.pending_guide and guide:
+                    self._pending_feedback('answer_saved', '答复已保存。仍待确定的安排会保留在这里。')
                 if isinstance(result, dict):
                     if result.get("review_ids") and hasattr(self.service, "review_pending_many"):
                         self._review_answered(result["review_ids"], account)
@@ -1043,23 +1376,36 @@ class CalendarPage(QWidget):
                 self.pending_rows = [item for item in self.pending_rows if item['id'] != identifier]
                 self._update_pending_count()
                 if row.get("operation") == "cancel":
-                    self.app.notice("已保留原日程" if action == "ignore" else "已取消原日程")
+                    message = "已保留原日程" if action == "ignore" else "已取消原日程"
                 else:
-                    self.app.notice("已跳过" if action == "ignore" else "已保存日程")
+                    message = "已跳过" if action == "ignore" else "已保存日程"
+                self.app.notice(message)
+                if guide is self.pending_guide and guide:
+                    self._pending_feedback('closed', f'第 3 / 3 步 · {message}。')
                 if not self.pending_rows:
                     self._paint_pending([])
             if action == "answer":
                 self.reload()
 
-        def failed(_):
+        def failed(message):
             self.pending_inflight.discard(identifier)
             self.pending_busy.discard(identifier)
+            if account != self.app.account_id():
+                return
+            if frame := self.pending_cards.get(identifier):
+                frame.show()
+            self._update_pending_count()
+            if guide is self.pending_guide and guide:
+                self._pending_cancelled(identifier, f'保存未完成 · {message}。原待定仍保留，请核对后重试。')
             self.reload()
 
-        self.app.run("", write, complete, "pending-local:" + identifier, failed)
+        if not self.app.run("", write, complete, "pending-local:" + identifier, failed):
+            failed("已有待定任务正在处理")
 
     def _review_answered(self, pending_ids, account):
-        self._queue_pending_review(account, pending_ids[0], lambda: self.service.review_pending_many(pending_ids),
+        guided = self.pending_guide.item_id if self.pending_guide else ''
+        identifier = guided if guided in pending_ids else pending_ids[0]
+        self._queue_pending_review(account, identifier, lambda: self.service.review_pending_many(pending_ids),
                                    "答复已保存，关联事项已排队复核。")
 
     def _review_pending(self, row, images=False, *, answer_saved=False):
@@ -1072,7 +1418,10 @@ class CalendarPage(QWidget):
         channel = f'pending-review:{account}:{identifier}'
         if channel in self.app.jobs:
             return
+        guide = self._pending_observer(identifier)
         self.app.notice(queued_message)
+        if guide:
+            self._pending_feedback('reviewing', queued_message)
 
         def done(result):
             if account != self.app.account_id():
@@ -1080,23 +1429,28 @@ class CalendarPage(QWidget):
             result = result or {}
             results = result.get('results', [result])
             if result.get('errors'):
-                self.app.notice('部分事项复核失败，可重新核对。', True)
+                stage, message = 'error', '部分事项复核失败，可重新核对。'
             elif any(item.get('scheduled') for item in results):
-                self.app.notice('复核完成，日程已更新。')
+                stage, message = 'closed', '复核完成，日程已更新。'
             elif results and all(item.get('status') in {'accepted', 'ignored', 'closed'} for item in results):
-                self.app.notice('这些待定事项已处理。')
+                stage, message = 'closed', '这些待定事项已处理。'
             else:
-                self.app.notice('复核完成，仍需确认安排。')
+                stage, message = 'answer_saved', '复核完成，仍需确认安排。'
+            self.app.notice(message, bool(result.get('errors')))
+            if guide is self.pending_guide and guide:
+                self._pending_feedback(stage, message)
             self.reload()
 
         def failed(message):
             if account == self.app.account_id():
                 self.app.notice(f'复核失败 · {message}', True)
+                if guide is self.pending_guide and guide:
+                    self._pending_feedback('error', f'复核失败 · {message}。已保存的答复会保留。')
                 self.reload()
 
         if not self.app.run('', lambda: review() if account == self.app.account_id() else None,
                             done, channel, failed):
-            self.app.notice('暂时无法开始待定复核。', True)
+            failed('暂时无法开始待定复核')
 
     def _paint_history(self, rows):
         empty_layout(self.history_list)
@@ -1144,15 +1498,38 @@ class CalendarPage(QWidget):
         self.app.run("", lambda: self.service.evidence(event_id), lambda rows: self._evidence_dialog(title, rows), "evidence")
 
     def open_pending_evidence(self, row):
+        guide = self.pending_guide
+        account = self.app.account_id()
+        if guide and guide.stage not in ('closed', 'saving', 'answering', 'reviewing'):
+            guide.item_id = row['id']
+            self._pending_feedback('evidence', '第 1 / 3 步 · 正在读取所选待定的通知原文。')
+        else:
+            guide = None
+
+        def display(rows):
+            if account != self.app.account_id():
+                return
+            self._evidence_dialog(row.get("title", "待定事项"), rows)
+            if guide is not self.pending_guide or not guide or guide.item_id != row['id']:
+                return
+            if rows:
+                self._pending_feedback('decision', '已查看依据。接下来请选择如何处理。')
+            else:
+                self._pending_feedback('missing', '没有读到可核对的原文。若不能确定安排，请先保留待定。')
+            self._show_pending_guide(self.pending_rows)
+
+        def failed(message):
+            if guide is self.pending_guide and guide and account == self.app.account_id():
+                self._pending_feedback('missing', f'依据未能读取 · {message}。请稍后重试。')
+                self._show_pending_guide(self.pending_rows)
+
         if hasattr(self.service, "pending_evidence"):
-            self.app.run("", lambda: self.service.pending_evidence(row["id"]),
-                         lambda rows: self._evidence_dialog(row.get("title", "待定事项"), rows), "evidence")
+            self.app.run("", lambda: self.service.pending_evidence(row["id"]), display, "evidence", failed)
         elif hasattr(self.service, "evidence_for_refs"):
             refs = row.get("evidence") or []
-            self.app.run("", lambda: self.service.evidence_for_refs(refs),
-                         lambda rows: self._evidence_dialog(row.get("title", "待定事项"), rows), "evidence")
+            self.app.run("", lambda: self.service.evidence_for_refs(refs), display, "evidence", failed)
         else:
-            self._evidence_dialog(row.get("title", "待定事项"), row.get("evidence") or [])
+            display(row.get("evidence") or [])
 
     def _evidence_dialog(self, title, rows, *, parent=None, compact=False):
         dialog = QDialog(parent or self)

@@ -4,7 +4,7 @@ import pytest
 from PySide6.QtWidgets import QApplication, QLabel, QPlainTextEdit, QPushButton
 
 from gui.desktop import MainWindow
-from gui.desktop_plugins import PluginDialog
+from gui.desktop_plugins import BUILT_IN_ASSISTANT_ID, PluginDialog
 from workspace_plugins import CATALOG, PluginLibrary, compatible, validate
 from workspace_service import WorkspaceService
 
@@ -86,6 +86,41 @@ def test_new_host_renderer_uses_in_app_panel(tmp_path):
         assert host.open(manifest['id'])
         assert host.views.currentWidget().text() == '示例面板'
         assert host.views.currentWidget().window() is window
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_installed_catalog_update_and_built_in_assistant_compatibility(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication(['tests', '-platform', 'offscreen'])
+    library = PluginLibrary(tmp_path)
+    old = deepcopy(CATALOG[0])
+    new = {**deepcopy(old), 'version': '2.0.0'}
+    assistant = {key: value for key, value in old.items() if key != 'actions'}
+    assistant.update(id=BUILT_IN_ASSISTANT_ID, name='旧版群聊助手', view='group-assistant')
+    library.install(old)
+    library.set_enabled(old['id'], False)
+    library.install(assistant)
+    catalog = {item['id']: {'manifest': item} for item in (new, assistant)}
+    monkeypatch.setattr('gui.desktop_plugins.cached_index', lambda _: catalog)
+    monkeypatch.setattr('gui.desktop_plugins.refresh_index', lambda _: catalog)
+    window = MainWindow(WorkspaceService(tmp_path), startup=False)
+    try:
+        manager = PluginDialog(window)
+        assert all(widget.text() != assistant['name'] for widget in manager.findChildren(QLabel))
+        assert not window.plugin_host.supports(assistant)
+        local_pane = manager.pages.widget(1)
+        update = next(widget for widget in local_pane.findChildren(QPushButton) if widget.text() == '更新')
+        assert update.toolTip() == '更新到 v2.0.0'
+        monkeypatch.setattr(manager, '_download', lambda record: manager._install(record['manifest']))
+        update.click()
+        state = library.entries()
+        assert state[old['id']]['manifest']['version'] == '2.0.0'
+        assert not state[old['id']]['enabled']
+        assert state[assistant['id']]['enabled']
+        manager._install({**assistant, 'version': '2.0.0'})
+        assert '已内置' in manager.feedback.text()
+        assert library.entries()[assistant['id']]['manifest']['version'] == assistant['version']
     finally:
         window.close()
         app.processEvents()

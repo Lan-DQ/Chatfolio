@@ -155,7 +155,7 @@ def test_guided_login_poll_loads_authorized_models_and_shows_next_step(qt, login
         assert dialog.ofm_login is None and dialog.ofm_model.count() == 2
         assert dialog.ofm_model.itemData(1) == 'buddy/model'
         assert '已登录 1 个账号' in dialog.status.text()
-        assert dialog.setup_lesson.heading.text().startswith('04')
+        assert dialog.setup_lesson.heading.text() == '第 2 / 4 步 · 选择账号模型'
     finally:
         dialog.reject()
 
@@ -198,25 +198,25 @@ def test_guided_api_checks_saved_configuration_before_testing(qt, provider):
     dialog = ApiDialog(window, settings, guided=True)
     try:
         lesson = dialog.setup_lesson
-        assert lesson.heading.text().startswith('01')
+        assert lesson.heading.text().startswith('第 1 / 4 步')
         assert lesson.ring.targets == (dialog.method_choices,)
         assert dialog.channels[provider].isChecked()
 
         dialog.channels[provider].click()
-        assert lesson.heading.text().startswith('02')
+        assert lesson.heading.text().startswith('第 2 / 4 步')
         assert '已保存' in lesson.detail.text()
         assert dialog.key.text() == ''
         lesson.next.click()
-        assert lesson.heading.text().startswith('03')
+        assert lesson.heading.text().startswith('第 3 / 4 步')
         assert not received
 
         dialog.model.setText('edited-model')
-        assert lesson.heading.text().startswith('02')
+        assert lesson.heading.text().startswith('第 2 / 4 步')
         lesson.next.click()
         dialog.check.click()
         window.complete(window.job('api'))
         assert received == [(settings['base_url'], 'edited-model', '', provider)]
-        assert lesson.heading.text().startswith('04')
+        assert lesson.heading.text().startswith('第 4 / 4 步')
         assert lesson.ring.targets == (dialog.save,)
     finally:
         dialog.reject()

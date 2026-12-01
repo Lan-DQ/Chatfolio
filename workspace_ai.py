@@ -9,8 +9,8 @@ from math import ceil
 import json
 import re
 from email.utils import parsedate_to_datetime
-from socket import SHUT_RDWR
-from threading import Event, Timer
+from socket import SHUT_RDWR, close as close_socket
+from threading import Event, Thread, Timer
 from time import monotonic, time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -214,17 +214,38 @@ def _open_with_deadline(handler, request, connection, **options):
             connect()
             raw_socket = http.sock
 
-            def interrupt_read():
-                request._response_expired.set()
+            def disconnect():
                 try:
                     raw_socket.shutdown(SHUT_RDWR)
                 except OSError:
                     pass
+                # urllib's response file can keep the OS handle open after the
+                # socket is marked closed. On Windows shutdown alone can leave
+                # a pending receive waiting until the peer closes.
+                handle = raw_socket.detach()
+                if handle != -1:
+                    try:
+                        close_socket(handle)
+                    except OSError:
+                        pass
+
+            def interrupt_read():
+                request._response_expired.set()
+                disconnect()
 
             watchdog = Timer(max(0, deadline - monotonic()), interrupt_read)
             watchdog.daemon = True
             request._response_watchdogs.append(watchdog)
             watchdog.start()
+            cancelled = getattr(request, '_response_cancel', None)
+            if cancelled is not None:
+                def watch_cancellation():
+                    while not request._response_finished.wait(.1):
+                        if cancelled():
+                            disconnect()
+                            return
+
+                Thread(target=watch_cancellation, daemon=True).start()
 
         http.connect = connect_and_watch
         return http
@@ -251,11 +272,124 @@ class ProviderReplyError(RuntimeError):
 
 
 class ProviderUnavailable(RuntimeError):
-    def __init__(self, description, *, code=None, retry_after=0, scope=''):
+    def __init__(self, description, *, code=None, retry_after=0, scope='', usage=None):
         super().__init__(description)
         self.code = code
         self.retry_after = retry_after
         self.scope = scope
+        self.usage = usage or {}
+
+
+class _StreamingUnsupported(Exception):
+    pass
+
+
+class _StreamingReply:
+    """Collect an OpenAI-style SSE reply. Only answer deltas are sent to the UI."""
+
+    _ANSWER_LIMIT = 8_000
+
+    def __init__(self, on_event):
+        self.on_event = on_event
+        self.content = []
+        self.calls = {}
+        self.usage = {}
+        self.reason = None
+        self.thinking = False
+        self._start = ''
+        self._hidden_until = ''
+        self._started_output = False
+        self._output_length = 0
+
+    def _show_thinking(self):
+        if not self.thinking and not self.content:
+            self.thinking = True
+            self.on_event('thinking', '')
+
+    def _output(self, text):
+        if not self._started_output:
+            self._start += text
+            prefix = self._start.lstrip().casefold()
+            for tag in ('<think>', '<analysis>'):
+                if prefix.startswith(tag):
+                    self._hidden_until = '</' + tag[1:]
+                    self._start = self._start.lstrip()[len(tag):]
+                    self._show_thinking()
+                    self._started_output = True
+                    break
+            else:
+                if any(tag.startswith(prefix) for tag in ('<think>', '<analysis>')):
+                    return
+                self._started_output = True
+            text, self._start = self._start, ''
+        if self._hidden_until:
+            text = self._start + text
+            end = text.casefold().find(self._hidden_until)
+            if end < 0:
+                self._start = text[-(len(self._hidden_until) - 1):]
+                return
+            text = text[end + len(self._hidden_until):]
+            self._start = self._hidden_until = ''
+        text = text[:self._ANSWER_LIMIT - self._output_length]
+        if text:
+            self._output_length += len(text)
+            self.content.append(text)
+            self.on_event('output', text)
+
+    def accept(self, data):
+        if not isinstance(data, dict):
+            raise ProviderReplyError('AI 接口返回了无效的流式事件。', self.usage)
+        if isinstance(data.get('usage'), dict):
+            self.usage = data['usage']
+        choices = data.get('choices')
+        if not isinstance(choices, list):
+            return
+        for choice in choices:
+            if not isinstance(choice, dict) or choice.get('index', 0) != 0:
+                continue
+            if isinstance(choice.get('finish_reason'), str):
+                self.reason = choice['finish_reason']
+            delta = choice.get('delta')
+            if not isinstance(delta, dict):
+                continue
+            if any(delta.get(key) for key in ('reasoning_content', 'reasoning', 'thinking', 'reasoning_details')):
+                self._show_thinking()
+            content = delta.get('content')
+            if isinstance(content, str) and content:
+                self._output(content)
+            calls = delta.get('tool_calls')
+            if isinstance(calls, list):
+                for call in calls:
+                    self._tool_delta(call)
+
+    def _tool_delta(self, update):
+        if not isinstance(update, dict):
+            return
+        index = update.get('index', 0)
+        if type(index) is not int or not 0 <= index < 32:
+            return
+        existing = self.calls.setdefault(index, {'id': '', 'type': 'function', 'function': {
+            'name': '', 'arguments': ''}})
+        identifier = update.get('id')
+        if isinstance(identifier, str):
+            existing['id'] += identifier
+        function = update.get('function')
+        if isinstance(function, dict):
+            for key in ('name', 'arguments'):
+                if isinstance(function.get(key), str):
+                    existing['function'][key] += function[key]
+
+    def result(self, done):
+        if not done and not self.reason:
+            raise ProviderReplyError('AI 接口的流式响应未完整结束。', self.usage)
+        content = ''.join(self.content)
+        calls = [item for _, item in sorted(self.calls.items()) if item['function']['name']]
+        if not content.strip() and not calls:
+            raise ProviderReplyError('AI 接口完成了流式请求，但没有返回可用回复。', self.usage)
+        message = {'role': 'assistant', 'content': content}
+        if calls:
+            message['tool_calls'] = calls
+        return message, self.usage, self.reason
 
 
 class ChatProvider:
@@ -416,8 +550,65 @@ class ChatProvider:
         return ProviderUnavailable(f'AI 接口返回 HTTP {status}，{hint}。', code=code, retry_after=retry, scope=scope)
 
     def complete(self, messages, tools, *, model='', force=False, max_tokens=1600, reasoning_effort=None):
+        return self._completion(messages, tools, model=model, force=force, max_tokens=max_tokens,
+                                reasoning_effort=reasoning_effort)
+
+    def complete_stream(self, messages, tools, *, on_event, cancelled, max_tokens=1600):
+        try:
+            return self._completion(messages, tools, max_tokens=max_tokens,
+                                    on_event=on_event, cancelled=cancelled)
+        except _StreamingUnsupported:
+            if cancelled():
+                raise ProviderReplyError('AI 请求已取消。', {}) from None
+            on_event('status', '此接口使用普通回复，正在等待完整内容…')
+            return self._completion(messages, tools, max_tokens=max_tokens, cancelled=cancelled)
+
+    def _read_stream(self, response, deadline, reply, cancelled):
+        remaining = self._BODY_LIMIT + 1
+        data = []
+        done = False
+        while remaining > 0:
+            if cancelled():
+                raise ProviderReplyError('AI 请求已取消。', reply.usage)
+            if monotonic() >= deadline:
+                raise TimeoutError()
+            raw_line = response.readline(remaining)
+            if cancelled():
+                raise ProviderReplyError('AI 请求已取消。', reply.usage)
+            remaining -= len(raw_line)
+            if remaining <= 0:
+                raise ProviderReplyError('AI 接口返回的内容超过大小限制。', reply.usage)
+            line = raw_line.rstrip(b'\r\n')
+            if line.startswith(b'data:'):
+                value = line[5:]
+                data.append(value[1:] if value.startswith(b' ') else value)
+            elif not line and data:
+                payload = b'\n'.join(data).strip()
+                data.clear()
+                if payload == b'[DONE]':
+                    done = True
+                    break
+                try:
+                    event = json.loads(payload)
+                except (ValueError, RecursionError):
+                    raise ProviderReplyError('AI 接口返回了无效的流式事件。', reply.usage) from None
+                if isinstance(event, dict) and event.get('error'):
+                    # OFM can send an error after the HTTP 200 and initial role chunk.
+                    embedded = HTTPError('', 503, '', response.headers, BytesIO(payload))
+                    failure = self._failure(embedded, deadline)
+                    failure.usage = reply.usage
+                    raise failure
+                reply.accept(event)
+            if not raw_line:
+                break
+        return reply.result(done)
+
+    def _completion(self, messages, tools, *, model='', force=False, max_tokens=1600,
+                    reasoning_effort=None, on_event=None, cancelled=None):
         active_model = model or self.model
         payload = {'model': active_model, 'messages': messages, 'max_tokens': max_tokens}
+        if on_event is not None:
+            payload.update(stream=True, stream_options={'include_usage': True})
         if tools:
             payload['tools'] = tools
         if reasoning_effort is not None:
@@ -435,15 +626,22 @@ class ChatProvider:
         deadline = monotonic() + self.request_timeout
 
         def make_request():
+            headers = {'Authorization': 'Bearer ' + self.key, 'Content-Type': 'application/json'}
+            if on_event is not None:
+                headers['Accept'] = 'text/event-stream, application/json'
             request = Request(url, data=_json(payload).encode('utf-8'),
-                              headers={'Authorization': 'Bearer ' + self.key, 'Content-Type': 'application/json'},
-                              method='POST')
+                              headers=headers, method='POST')
             request._response_deadline = deadline
             request._response_watchdogs = []
             request._response_expired = Event()
+            request._response_cancel = cancelled
+            request._response_finished = Event()
             return request
 
+        if cancelled and cancelled():
+            raise ProviderReplyError('AI 请求已取消。', {})
         request = make_request()
+        streamed = partial = None
         try:
             try:
                 response = (self._direct_opener or self.opener).open(request, timeout=self.request_timeout)
@@ -461,26 +659,58 @@ class ChatProvider:
                                                     _DeadlineHTTP(), _DeadlineHTTPS())
                 for watchdog in request._response_watchdogs:
                     watchdog.cancel()
+                request._response_finished.set()
                 request = make_request()
                 response = self._direct_opener.open(request, timeout=remaining)
             with response:
-                body = self._read_body(response, deadline, self._BODY_LIMIT)
+                headers = getattr(response, 'headers', {})
+                if on_event is not None and 'text/event-stream' in headers.get('Content-Type', '').casefold():
+                    partial = _StreamingReply(on_event)
+                    streamed = self._read_stream(response, deadline, partial, cancelled)
+                else:
+                    body = self._read_body(response, deadline, self._BODY_LIMIT)
         except HTTPError as exc:
             try:
+                if on_event is not None and exc.code in (400, 422, 501):
+                    try:
+                        raw = self._read_body(exc.fp, min(deadline, monotonic() + 1), 64 << 10)
+                    except (OSError, HTTPException, ValueError, AttributeError, TypeError):
+                        raw = b''
+                    lowered = raw.lower()
+                    if (re.search(rb'\bstream(?:ing|_options)?\b', lowered)
+                            and any(marker in lowered for marker in (
+                                b'not support', b'unsupported', b'unknown', b'unrecognized', b'not permitted',
+                                b'not allowed', b'extra_forbidden', b'not implemented'))):
+                        raise _StreamingUnsupported() from None
                 failure = self._failure(exc, deadline)
             finally:
                 exc.close()
             raise failure from None
+        except ProviderReplyError as exc:
+            if request._response_expired.is_set() and not (cancelled and cancelled()):
+                raise ProviderUnavailable(f'AI 接口在 {self.request_timeout:g} 秒内没有返回完整响应。',
+                                          code=408, usage=exc.usage) from None
+            raise
         except (OSError, HTTPException) as exc:
+            usage = partial.usage if partial is not None else {}
+            if cancelled and cancelled():
+                raise ProviderReplyError('AI 请求已取消。', usage) from None
             reason = exc.reason if isinstance(exc, URLError) else exc
             if isinstance(reason, TimeoutError) or request._response_expired.is_set() or monotonic() >= deadline:
-                raise ProviderUnavailable(f'AI 接口在 {self.request_timeout:g} 秒内没有返回完整响应。', code=408) from None
-            raise ProviderUnavailable('AI 接口连接中断，请检查网络。') from None
+                raise ProviderUnavailable(f'AI 接口在 {self.request_timeout:g} 秒内没有返回完整响应。',
+                                          code=408, usage=usage) from None
+            raise ProviderUnavailable('AI 接口连接中断，请检查网络。', usage=usage) from None
         finally:
+            request._response_finished.set()
             for watchdog in request._response_watchdogs:
                 watchdog.cancel()
+        if cancelled and cancelled():
+            raise ProviderReplyError('AI 请求已取消。', streamed[1] if streamed is not None else {})
         if request._response_expired.is_set() or monotonic() >= deadline:
-            raise ProviderUnavailable(f'AI 接口在 {self.request_timeout:g} 秒内没有返回完整响应。', code=408)
+            raise ProviderUnavailable(f'AI 接口在 {self.request_timeout:g} 秒内没有返回完整响应。',
+                                      code=408, usage=streamed[1] if streamed is not None else {})
+        if streamed is not None:
+            return streamed
         if len(body) > self._BODY_LIMIT:
             raise ProviderReplyError('AI 接口返回的内容超过大小限制。', {})
         try:
@@ -493,6 +723,13 @@ class ChatProvider:
             message = choice['message']
             if not isinstance(message, dict):
                 raise TypeError()
+            if cancelled is not None and isinstance(message.get('content'), str):
+                sanitized = _StreamingReply(lambda *_: None)
+                sanitized._output(message['content'])
+                # Ordinary JSON can ignore stream=True. Remove the same hidden markup
+                # without claiming a streaming response was delivered.
+                if sanitized._hidden_until or sanitized._started_output:
+                    message = {**message, 'content': ''.join(sanitized.content)}
             return message, usage if isinstance(usage, dict) else {}, choice.get('finish_reason')
         except (KeyError, IndexError, TypeError):
             usage = answer.get('usage') if isinstance(answer, dict) else {}

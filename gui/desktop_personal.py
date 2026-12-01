@@ -42,7 +42,43 @@ class AppearanceDialog(QDialog):
         layout.addWidget(self.theme)
         layout.addLayout(preview)
         layout.addWidget(self.reduced)
-        layout.addWidget(button('应用主题', self.accept, 'primary'))
+        self.apply_button = button('应用主题', self.accept, 'primary')
+        layout.addWidget(self.apply_button)
+        self.theme_guide = None
+        self._report_theme = None
+        self.theme.currentIndexChanged.connect(self._theme_selected)
+        self.theme.activated.connect(self._theme_selected)
+
+    def start_theme_guide(self, report):
+        self.stop_theme_guide()
+        self._report_theme = report
+        self.theme_guide = DialogGuide(self)
+        self.layout().insertWidget(1, self.theme_guide)
+        self.theme_guide.step_changed.connect(report)
+        self.theme_guide.step('第 1 / 2 步 · 选择主题', '打开下拉框，点一个喜欢的主题，看看旁边的预览。', self.theme)
+
+    def _theme_selected(self, _index):
+        if self._report_theme:
+            self.theme_guide.step('第 2 / 2 步 · 应用主题', f'当前预览是「{self.theme.currentText()}」。点「应用主题」保存。',
+                                  self.apply_button)
+
+    def report_theme_result(self, result):
+        if self._report_theme:
+            if result == QDialog.DialogCode.Accepted:
+                self._report_theme('已完成 · 更换主题', f'已应用「{self.theme.currentText()}」。')
+            else:
+                self._report_theme('引导已结束', '已离开主题页面，本次选择未应用。')
+
+    def stop_theme_guide(self):
+        if self.theme_guide:
+            guide, self.theme_guide = self.theme_guide, None
+            guide.step_changed.disconnect(self._report_theme)
+            guide.step('', '')
+            guide.ring_update.stop()
+            for widget in (guide.ring, guide.bubble, guide):
+                widget.hide()
+                widget.deleteLater()
+        self._report_theme = None
 
 
 class ProfileDialog(QDialog):

@@ -4,13 +4,19 @@ from pathlib import Path
 from PySide6.QtCore import QProcess, Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QLineEdit, QMenu, QMessageBox,
                                QPlainTextEdit, QStackedWidget, QWidget)
+from shiboken6 import isValid
 
+from gui.desktop_ai_guidance import GuideOverlay
 from gui.desktop_appearance import Mascot
 from gui.desktop_motion import Dropdown, SlidingChoices
+from gui.desktop_onboarding import DialogGuide
 from gui.desktop_process_plugin import ProcessPluginPanel
 from gui.desktop_widgets import box, button, card, empty_layout, label, scroll
 from workspace_plugin_catalog import cached_index, check_program, download_plugin, program_path, refresh_index
 from workspace_plugins import CATALOG, PROGRAM_SCHEMAS, PluginLibrary, compatible, read_package
+
+
+BUILT_IN_ASSISTANT_ID = 'chatfolio.group-assistant'
 
 
 def _plain(widget):
@@ -63,7 +69,7 @@ class PluginHost(QWidget):
         return manifest.get('view', 'text-actions')
 
     def supports(self, manifest):
-        if not compatible(manifest):
+        if manifest['id'] == BUILT_IN_ASSISTANT_ID or not compatible(manifest):
             return False
         if manifest['schema'] == 4:
             return self.controller is not None
@@ -121,6 +127,9 @@ class PluginHost(QWidget):
         self.active_id = identifier
         self.title.setText(manifest['name'])
         self.views.setCurrentWidget(self._views[identifier])
+        close_assistant = getattr(self.controller, 'close_assistant', None)
+        if close_assistant is not None:
+            close_assistant()
         self.show()
         return True
 
@@ -138,6 +147,15 @@ class PluginDialog(QDialog):
         self.library = PluginLibrary(self.data_root)
         self.catalog = cached_index(self.data_root)
         self.busy = False
+        self._busy_channel = ''
+        self._guide_mode = ''
+        self._guide_report = None
+        self._guide_done = False
+        self._panel_closed = False
+        self._catalog_failed = False
+        self._failed_plugin_id = ''
+        self._requested_plugin = None
+        self.install_guide = None
         self.setWindowTitle('插件中心')
         self.resize(710, 530)
         layout = box(self, margins=(22, 18, 22, 16), spacing=10)
@@ -153,9 +171,11 @@ class PluginDialog(QDialog):
         tabs = SlidingChoices()
         self.pages = QStackedWidget()
         self.lists = []
+        self.tabs = []
         for index, title in enumerate(('发现插件', '已安装')):
             tab = button(title, lambda _, n=index: self.pages.setCurrentIndex(n), 'chip')
             tabs.add(tab)
+            self.tabs.append(tab)
             pane = QWidget()
             rows = box(pane, margins=(1, 4, 6, 5), spacing=8)
             self.lists.append(rows)
@@ -164,12 +184,14 @@ class PluginDialog(QDialog):
         self.pages.currentChanged.connect(tabs.select)
         controls.addWidget(tabs)
         controls.addStretch()
-        controls.addWidget(button('从文件安装', self._import, 'primary'))
+        self.import_button = button('从文件安装', self._import, 'primary')
+        controls.addWidget(self.import_button)
         layout.addLayout(controls)
         discovery = box(horizontal=True, spacing=8)
         self.search = QLineEdit()
         self.search.setPlaceholderText('搜索插件名称、功能或发布者')
         self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._search_changed)
         self.search.textChanged.connect(self.refresh)
         discovery.addWidget(self.search, 1)
         self.reload_button = button('刷新目录', self._reload_catalog, 'quiet', 'refresh')
@@ -181,38 +203,158 @@ class PluginDialog(QDialog):
         footer.addWidget(self.feedback, 1)
         footer.addWidget(button('关闭', self.accept, 'quiet'))
         layout.addLayout(footer)
+        self.tabs[0].clicked.connect(self._discover_clicked)
+        self.pages.currentChanged.connect(self._guide_page_changed)
+        self.finished.connect(self._guide_closed)
         self.refresh()
         QTimer.singleShot(0, self._reload_catalog)
+
+    def start_install_guide(self, mode, report):
+        if mode not in ('catalog', 'file', 'choose'):
+            raise ValueError('未知的插件安装引导方式。')
+        if self.install_guide is None:
+            self.install_guide = DialogGuide(self)
+            _plain(self.install_guide.detail)
+            self.install_guide.step_changed.connect(self._report_guide_step)
+        self._guide_mode = mode
+        self._guide_report = report
+        self._guide_done = False
+        self._failed_plugin_id = ''
+        if mode == 'file':
+            self._file_guide()
+        elif mode == 'catalog':
+            self.pages.setCurrentIndex(0)
+            self._catalog_guide()
+        else:
+            self._guide_step('第 1 / 3 步 · 选择安装方式', '想在线找插件就点「发现插件」。已有插件 ZIP 就点「从文件安装」。',
+                             self.tabs[0], self.import_button)
+
+    def stop_install_guide(self):
+        self._guide_mode = ''
+        self._guide_report = None
+        self._guide_done = False
+        if self.install_guide:
+            self.install_guide.step('', '')
+            self.install_guide.ring_update.stop()
+            self.install_guide.ring.hide()
+            self.install_guide.bubble.hide()
+
+    def _guide_step(self, heading, detail, *targets):
+        if self._guide_mode:
+            self.install_guide.step(heading, detail, *targets)
+
+    def _report_guide_step(self, heading, detail):
+        if self._guide_report:
+            self._guide_report(heading, detail)
+
+    def _guide_closed(self, _):
+        self._panel_closed = True
+        if self._guide_mode and not self._guide_done:
+            if self._busy_channel == 'plugin-download':
+                self._report_guide_step('插件中心已关闭', '下载可能继续，但关闭后不会安装。重新打开插件中心可以再点「安装」。')
+            else:
+                self._report_guide_step('插件安装导览已退出', '可以随时重新打开插件中心继续。')
+        self.stop_install_guide()
+
+    def _discover_clicked(self):
+        if self._guide_mode and not self._guide_done and self._busy_channel != 'plugin-download':
+            self._guide_mode = 'catalog'
+            self._catalog_guide()
+
+    def _guide_page_changed(self, page):
+        if self._guide_mode == 'catalog' and not self._guide_done and self._busy_channel != 'plugin-download':
+            if page == 1 and not self._failed_plugin_id:
+                self._guide_step('第 1 / 3 步 · 回到「发现插件」', '这里显示已安装的插件。继续找新插件时，点「发现插件」。', self.tabs[0])
+            else:
+                self._catalog_guide()
+
+    def _search_changed(self):
+        self._failed_plugin_id = ''
+        if self._guide_mode == 'choose' and self.pages.currentIndex() == 0:
+            self._guide_mode = 'catalog'
+
+    def _catalog_guide(self):
+        if self._guide_mode != 'catalog' or self._guide_done:
+            return
+        if self._busy_channel == 'plugin-download':
+            self._guide_step('第 3 / 3 步 · 正在下载并校验插件',
+                             f'正在处理「{self._requested_plugin["name"]}」。安装完成后会出现在「已安装」。',
+                             self.feedback)
+            return
+        if self._failed_plugin_id:
+            targets = self._update_targets if self.pages.currentIndex() == 1 else self._install_targets
+            _, retry = targets.get(self._failed_plugin_id, ('', self.search))
+            self._guide_step('第 3 / 3 步 · 插件操作未完成',
+                             '请查看插件中心底部的错误。可以重新点「安装」或「更新」重试，也可以选另一个插件。', retry)
+        elif self.pages.currentIndex() != 0:
+            return
+        elif self.search.text().strip() and self._busy_channel != 'plugin-catalog':
+            if not self._visible_matches:
+                self._guide_step('第 1 / 3 步 · 没有匹配的插件', '换个词或清空搜索，也可以点「刷新目录」获取最新插件。',
+                                 self.search, self.reload_button)
+            elif len(self._install_targets) == 1:
+                name, control = next(iter(self._install_targets.values()))
+                self.pages.currentWidget().ensureWidgetVisible(control)
+                self._guide_step('第 2 / 3 步 · 找到可安装的插件', f'检查「{name}」的名称和发布者，然后点高亮的按钮。', control)
+            else:
+                self._guide_step('第 2 / 3 步 · 查看搜索结果', '对照名称和发布者，点目标插件旁的「安装」。已安装的插件可从「已安装」打开。',
+                                 self.search, self.tabs[1])
+        elif self._busy_channel == 'plugin-catalog':
+            self._guide_step('第 1 / 3 步 · 正在刷新插件目录', '目录加载完成后，可以用这里的搜索框查找插件。', self.search)
+        elif self._catalog_failed:
+            self._guide_step('第 1 / 3 步 · 目录刷新失败', '仍可以搜索现有条目。要重试请点「刷新目录」，已有 ZIP 也可从文件安装。',
+                             self.reload_button, self.search, self.import_button)
+        else:
+            self._guide_step('第 1 / 3 步 · 搜索插件', '输入插件名称或功能，例如「文本」。看到合适的插件后，再点它旁边的「安装」。',
+                             self.search)
+
+    def _file_guide(self, heading='从 ZIP 文件安装',
+                    detail='点击「从文件安装」，并选择插件的 ZIP 文件。选好后会显示名称和发布者供你确认。', *, step=1):
+        if not self._guide_done:
+            self._guide_step(f'第 {step} / 3 步 · {heading}', detail, self.import_button)
 
     def _reload_catalog(self):
         self._background('正在刷新插件目录…', lambda: refresh_index(self.data_root),
                          self._catalog_ready, 'plugin-catalog')
 
     def _catalog_ready(self, catalog):
+        self._catalog_failed = False
         self.catalog = catalog
         self.feedback.setText(f'目录已更新 · {len(catalog)} 个 GitHub 插件')
-        self.refresh()
 
     def _background(self, message, work, done, channel):
         if self.busy:
             return
         self.busy = True
+        self._busy_channel = channel
+        if channel == 'plugin-download':
+            self.import_button.setEnabled(False)
         self.reload_button.setEnabled(False)
         self.feedback.setText(message)
         self.refresh()
 
         def finish():
             self.busy = False
+            self._busy_channel = ''
             self.reload_button.setEnabled(True)
+            self.import_button.setEnabled(True)
 
         def success(value):
+            if self._panel_closed or not isValid(self):
+                return
             finish()
             done(value)
             self.refresh()
 
         def failed(error):
+            if self._panel_closed or not isValid(self):
+                return
             finish()
             self.feedback.setText(error)
+            if channel == 'plugin-catalog':
+                self._catalog_failed = True
+            elif channel == 'plugin-download':
+                self._failed_plugin_id = self._requested_plugin['id']
             self.refresh()
 
         if not self.window.run(message.rstrip('…'), work, success, channel, failed):
@@ -224,10 +366,14 @@ class PluginDialog(QDialog):
                    for term in query.split())
 
     def refresh(self, *_):
+        self._install_targets = {}
+        self._update_targets = {}
+        self._visible_matches = 0
         for rows in self.lists:
             empty_layout(rows)
         try:
             installed = self.library.entries()
+            installed.pop(BUILT_IN_ASSISTANT_ID, None)
         except (OSError, ValueError) as exc:
             self.feedback.setText(str(exc))
             return
@@ -237,11 +383,10 @@ class PluginDialog(QDialog):
             manifest = record['manifest']
             if key not in entries or self._version(manifest) >= self._version(entries[key][0]):
                 entries[key] = (manifest, record)
-        found = 0
         for manifest, remote in sorted(entries.values(), key=lambda entry: entry[0]['name']):
-            if not self._matches(manifest):
+            if manifest['id'] == BUILT_IN_ASSISTANT_ID or not self._matches(manifest):
                 continue
-            found += 1
+            self._visible_matches += 1
             existing = installed.get(manifest['id'])
             current = self._version(existing['manifest']) if existing else ()
             _, actions = self._entry(bundled, manifest, 'GitHub' if remote else '随工作台提供')
@@ -252,9 +397,11 @@ class PluginDialog(QDialog):
             else:
                 install = button('更新' if existing else '安装', lambda _, item=manifest, record=remote:
                                  self._download(record) if record else self._install(item), 'primary')
-                install.setEnabled(not remote or not self.busy)
+                install.setEnabled(not self.busy if remote else self._busy_channel != 'plugin-download')
                 actions.addWidget(install)
-        if not found:
+                if install.isEnabled():
+                    self._install_targets[manifest['id']] = (manifest['name'], install)
+        if not self._visible_matches:
             bundled.addWidget(label('没有找到匹配的插件。', 'muted'))
         shown = 0
         for key, state in sorted(installed.items(), key=lambda pair: pair[1]['manifest']['name']):
@@ -267,6 +414,15 @@ class PluginDialog(QDialog):
             run = button('打开', lambda _, item=manifest: self._launch_program(item) if item['schema'] == 2 else self._run(item), 'primary')
             run.setEnabled(enabled and self.window.plugin_host.supports(manifest))
             actions.addWidget(run)
+            latest, remote = entries.get(key, (manifest, None))
+            if self._version(latest) > self._version(manifest) and self.window.plugin_host.supports(latest):
+                update = button('更新', lambda _, item=latest, record=remote:
+                                self._download(record) if record else self._install(item), 'quiet')
+                update.setToolTip(f"更新到 v{latest['version']}")
+                update.setEnabled(not self.busy)
+                actions.addWidget(update)
+                if update.isEnabled():
+                    self._update_targets[key] = (manifest['name'], update)
             actions.addWidget(button('停用' if enabled else '启用', lambda _, k=key, e=enabled:
                                      self._change(lambda: self.library.set_enabled(k, not e),
                                                   '插件已停用。' if e else '插件已启用。'), 'quiet'))
@@ -280,13 +436,24 @@ class PluginDialog(QDialog):
             local.addWidget(frame)
         for rows in self.lists:
             rows.addStretch()
+        if self._guide_mode == 'catalog':
+            QTimer.singleShot(0, self, self._catalog_guide)
 
     @staticmethod
     def _version(manifest):
         return tuple(map(int, manifest['version'].split('.')))
 
     def _download(self, record):
-        self._background(f"正在下载「{record['manifest']['name']}」…",
+        if self.busy:
+            return
+        self._requested_plugin = record['manifest']
+        name = self._requested_plugin['name']
+        self._failed_plugin_id = ''
+        if self._guide_mode and not self._guide_done:
+            self._guide_mode = 'catalog'
+            self._guide_step('第 3 / 3 步 · 正在下载并校验插件', f'正在处理「{name}」。安装完成后会出现在「已安装」。',
+                             self.feedback)
+        self._background(f"正在下载「{name}」…",
                          lambda: download_plugin(self.data_root, record), self._install, 'plugin-download')
 
     def _launch_program(self, manifest):
@@ -329,25 +496,79 @@ class PluginDialog(QDialog):
         self.refresh()
         return True
 
-    def _install(self, manifest):
-        if not self.window.plugin_host.supports(manifest):
-            self.feedback.setText('此插件需要新版 Chatfolio。')
+    def _install(self, manifest, *, method='catalog'):
+        if self._guide_mode and not self._guide_done:
+            self._guide_mode = method
+        name = manifest['name']
+        try:
+            if manifest['id'] == BUILT_IN_ASSISTANT_ID:
+                raise ValueError('群聊助手已内置，请使用主窗口里的「AI 助手」。')
+            if not self.window.plugin_host.supports(manifest):
+                raise ValueError('此插件需要新版 Chatfolio。')
+            previous = self.library.entries().get(manifest['id'], {}).get('manifest')
+            self.library.install(manifest)
+        except (ValueError, OSError) as exc:
+            self.feedback.setText(str(exc))
+            if method == 'file':
+                self._file_guide('插件未安装', '请查看底部提示。可以换一个兼容的 ZIP 重试。')
+            else:
+                self._failed_plugin_id = manifest['id']
+                self._catalog_guide()
             return
-        previous = self.library.entries().get(manifest['id'], {}).get('manifest')
-        if self._change(lambda: self.library.install(manifest), f"已安装「{manifest['name']}」。"):
-            self._discard_program(previous)
-            self.pages.setCurrentIndex(1)
+        self.feedback.setText(f'已安装「{name}」。')
+        self._discard_program(previous)
+        self.window.plugin_host.reload()
+        guided = self._guide_mode and not self._guide_done
+        if guided:
+            self._guide_done = True
+            if not self._matches(manifest):
+                self.search.clear()
+        self.refresh()
+        self.pages.setCurrentIndex(1)
+        if guided:
+            self._guide_step('第 3 / 3 步 · 插件安装完成',
+                             f'「{name}」已在「已安装」列表中。可以对照名称，再按需要点「打开」。', self.tabs[1])
 
     def _import(self):
+        if self._guide_mode and not self._guide_done:
+            self._guide_mode = 'file'
+            self._file_guide('选择插件 ZIP', '在文件窗口选一个插件 ZIP。返回后会显示插件名称和发布者。')
         path, _ = QFileDialog.getOpenFileName(self, '选择工作台插件包', '', '插件包 (*.zip)')
         if not path:
+            self._file_guide('没有选择文件', '可以再点「从文件安装」选择 ZIP，或去「发现插件」在线查找。')
             return
         try:
             manifest = read_package(Path(path))
         except ValueError as exc:
             self.feedback.setText(str(exc))
+            self._file_guide('无法读取这个 ZIP', '请查看底部提示，然后重新选择插件 ZIP。独立工具可从插件目录安装。')
             return
-        self._install(manifest)
+        if not self.window.plugin_host.supports(manifest):
+            self._install(manifest, method='file')
+            return
+        confirmation = QMessageBox(self)
+        confirmation.setWindowTitle('确认安装插件')
+        confirmation.setTextFormat(Qt.TextFormat.PlainText)
+        confirmation.setText(f"安装「{manifest['name']}」 v{manifest['version']}？")
+        confirmation.setInformativeText(f"发布者：{manifest['publisher']}\n只在确认来源可信时安装。")
+        confirmation.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        confirmation.button(QMessageBox.StandardButton.Yes).setText('确认安装')
+        confirmation.button(QMessageBox.StandardButton.No).setText('取消')
+        confirmation.setDefaultButton(QMessageBox.StandardButton.No)
+        self._file_guide('确认安装信息', '核对弹窗中的插件名称和发布者，再决定是否确认安装。', step=2)
+        modal_guide = None
+        if self._guide_mode and not self._guide_done:
+            modal_guide = GuideOverlay(confirmation, keep_during_input=True)
+            QTimer.singleShot(0, confirmation,
+                              lambda: modal_guide.point_to(confirmation.button(QMessageBox.StandardButton.Yes)))
+        confirmed = confirmation.exec() == QMessageBox.StandardButton.Yes
+        if modal_guide is not None:
+            modal_guide.clear()
+        confirmation.deleteLater()
+        if not confirmed:
+            self._file_guide('已取消安装', '插件尚未安装。想重试可以重新选择同一个 ZIP，或选择别的文件。')
+            return
+        self._install(manifest, method='file')
 
     def _remove(self, manifest):
         if self._change(lambda: self.library.remove(manifest['id']), f"已卸载「{manifest['name']}」。"):

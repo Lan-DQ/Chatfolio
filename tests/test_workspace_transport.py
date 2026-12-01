@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from io import BytesIO
@@ -23,6 +24,166 @@ class Opener:
         if isinstance(self.reply, Exception):
             raise self.reply
         return BytesIO(self.reply)
+
+
+@contextmanager
+def completion_server(respond):
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            respond(self, payload)
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_port}/v1'
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+
+
+def _event(handler, *, delta=None, final=None, usage=None):
+    payload = {'choices': [{'index': 0, 'delta': delta or {}, 'finish_reason': final}]}
+    if usage:
+        payload = {'choices': [], 'usage': usage}
+    handler.wfile.write(b'data: ' + json.dumps(payload, ensure_ascii=False).encode() + b'\r\n\r\n')
+    handler.wfile.flush()
+
+
+def _open_stream(handler):
+    handler.send_response(200)
+    handler.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+    handler.end_headers()
+
+
+def test_assistant_stream_reports_thinking_and_output_before_finish_on_ofm():
+    thinking, first_text = Event(), Event()
+    events, requests = [], []
+
+    def respond(handler, payload):
+        requests.append(payload)
+        _open_stream(handler)
+        handler.wfile.write(b': heartbeat\r\n\r\n')
+        _event(handler, delta={'reasoning': 'never expose this'})
+        if not thinking.wait(2):
+            return
+        _event(handler, delta={'content': '查到'})
+        if not first_text.wait(2):
+            return
+        _event(handler, delta={'content': '了。', 'tool_calls': [
+            {'index': 0, 'id': 'call_1', 'function': {'name': 'show_control', 'arguments': '{"step":'}}]})
+        _event(handler, delta={'tool_calls': [{'index': 0, 'function': {'arguments': '1}'}}]})
+        _event(handler, usage={'prompt_tokens': 11, 'completion_tokens': 4})
+        _event(handler, final='tool_calls')
+        handler.wfile.write(b'data: [DONE]')  # Some gateways omit the terminal blank line.
+
+    def received(kind, value):
+        events.append((kind, value))
+        if kind == 'thinking':
+            thinking.set()
+        if kind == 'output':
+            first_text.set()
+
+    with completion_server(respond) as url:
+        provider = OFMProvider('buddy/example', base_url=url, key='key', channels={'buddy'})
+        reply, usage, reason = provider.complete_stream([], [], on_event=received, cancelled=lambda: False)
+    assert requests[0]['stream'] is True and requests[0]['stream_options'] == {'include_usage': True}
+    assert events == [('thinking', ''), ('output', '查到'), ('output', '了。')]
+    assert reply['content'] == '查到了。' and reason == 'tool_calls'
+    assert reply['tool_calls'][0]['function'] == {'name': 'show_control', 'arguments': '{"step":1}'}
+    assert usage == {'prompt_tokens': 11, 'completion_tokens': 4}
+
+
+def test_assistant_stream_handles_untagged_finish_and_hidden_content_markup():
+    def respond(handler, _):
+        _open_stream(handler)
+        for text in ('<th', 'ink>secret', '</thi', 'nk>最终', '答案'):
+            _event(handler, delta={'content': text})
+        _event(handler, final='stop')
+
+    events = []
+    with completion_server(respond) as url:
+        provider = ChatProvider(url, 'example', 'key')
+        reply, _, _ = provider.complete_stream([], [], on_event=lambda *event: events.append(event),
+                                               cancelled=lambda: False)
+    assert reply['content'] == '最终答案'
+    assert events == [('thinking', ''), ('output', '最终'), ('output', '答案')]
+
+
+def test_assistant_stream_preserves_usage_on_in_band_ofm_failure():
+    def respond(handler, _):
+        _open_stream(handler)
+        _event(handler, usage={'prompt_tokens': 10})
+        body = b'{"error":{"message":"all accounts rate limited detail secret"}}'
+        handler.wfile.write(b'data: ' + body + b'\n\n')
+
+    with completion_server(respond) as url:
+        provider = OFMProvider('buddy/example', base_url=url, key='key', channels={'buddy'})
+        with pytest.raises(ProviderUnavailable) as failure:
+            provider.complete_stream([], [], on_event=lambda *_: None, cancelled=lambda: False)
+    assert failure.value.code == 429 and failure.value.scope == 'supplier'
+    assert failure.value.usage == {'prompt_tokens': 10}
+    assert 'secret' not in str(failure.value)
+
+
+def test_assistant_stream_retries_only_an_explicit_stream_compatibility_rejection():
+    requests, events = [], []
+
+    def respond(handler, payload):
+        requests.append(payload)
+        if payload.get('stream'):
+            handler.send_response(400)
+            body = b'{"error":{"message":"stream_options is not supported"}}'
+        else:
+            handler.send_response(200)
+            body = '{"choices":[{"message":{"content":"普通回复"}}],"usage":{"completion_tokens":4}}'.encode()
+        handler.send_header('Content-Type', 'application/json')
+        handler.send_header('Content-Length', str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    with completion_server(respond) as url:
+        provider = ChatProvider(url, 'example', 'key')
+        reply, usage, _ = provider.complete_stream([], [], on_event=lambda *event: events.append(event),
+                                                   cancelled=lambda: False)
+    assert len(requests) == 2 and requests[0]['stream'] and 'stream' not in requests[1]
+    assert [kind for kind, _ in events] == ['status']
+    assert reply['content'] == '普通回复' and usage == {'completion_tokens': 4}
+
+
+def test_assistant_stop_interrupts_a_connected_stream_waiting_for_data():
+    stopped, open_response, release_server = Event(), Event(), Event()
+    response = []
+
+    def respond(handler, _):
+        _open_stream(handler)
+        _event(handler, delta={'role': 'assistant'})
+        open_response.set()
+        release_server.wait(4)
+
+    with completion_server(respond) as url:
+        provider = ChatProvider(url, 'example', 'key')
+
+        def request():
+            try:
+                provider.complete_stream([], [], on_event=lambda *_: None, cancelled=stopped.is_set)
+            except (ProviderReplyError, ProviderUnavailable) as error:
+                response.append(error)
+
+        thread = Thread(target=request, daemon=True)
+        thread.start()
+        assert open_response.wait(2)
+        try:
+            stopped.set()
+            thread.join(1)
+            assert not thread.is_alive()
+        finally:
+            release_server.set()
+    assert len(response) == 1 and '已取消' in str(response[0])
 
 
 @pytest.mark.parametrize('status,payload,code,scope', [

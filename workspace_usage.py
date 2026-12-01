@@ -113,11 +113,17 @@ class UsageLedger:
                        (account, run, int(time()), elapsed))
 
     def daily(self, account, begin, end):
+        """Return daily model usage grouped by purpose, plus analysis timing."""
         args = (account, begin, end)
         scope = 'WHERE account=? AND at>=? AND at<?'
         with closing(self._connect()) as db:
-            models = [(row[0].partition(':')[0], row[1], _total(row[2:])) for row in db.execute(
-                f'SELECT provider,model,{_SUM} FROM model_usage {scope} GROUP BY provider,model', args)]
+            groups = db.execute(f"""SELECT provider, model,
+                CASE WHEN stage IN ('assistant','test') THEN stage ELSE 'analysis' END,
+                sum(account='' AND stage='assistant'), {_SUM}
+                FROM model_usage {self._day_scope(True)}
+                GROUP BY 1,2,3""", args)
+            models = [(provider.partition(':')[0], model, purpose, unlinked, _total(totals))
+                      for provider, model, purpose, unlinked, *totals in groups]
             timing = [(row[0].partition(':')[0], *row[1:]) for row in db.execute(
                 f"""SELECT provider,model,sum(elapsed),sum(outcome!='ok'),sum(outcome='limit'),count(*),
                            sum(CASE WHEN outcome='ok' THEN output ELSE 0 END),
@@ -126,11 +132,16 @@ class UsageLedger:
             wall = db.execute(f'SELECT sum(elapsed) FROM analysis_run_timing {scope}', args).fetchone()[0]
             return models, timing, wall
 
-    def trend(self, account, begin, end):
+    @staticmethod
+    def _day_scope(include_unlinked_assistant):
+        account = "(account=? OR (account='' AND stage='assistant'))" if include_unlinked_assistant else 'account=?'
+        return f'WHERE {account} AND at>=? AND at<?'
+
+    def trend(self, account, begin, end, *, include_unlinked_assistant=False):
         with closing(self._connect()) as db:
             return db.execute(
-                """SELECT date(at+28800,'unixepoch'),provider,model,sum(input+output)
-                   FROM model_usage WHERE account=? AND at>=? AND at<?
+                f"""SELECT date(at+28800,'unixepoch'),provider,model,sum(input+output)
+                   FROM model_usage {self._day_scope(include_unlinked_assistant)}
                    GROUP BY 1,2,3""", (account, begin, end)).fetchall()
 
     def measurement(self, account, provider, model, economy, review, baseline, actual):

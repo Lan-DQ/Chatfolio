@@ -2,10 +2,13 @@ from types import SimpleNamespace
 from time import monotonic
 
 import pytest
+from PySide6.QtCore import QTimer
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from gui.desktop_calendar import CalendarPage
 from gui.desktop import MainWindow
+from workspace_service import WorkspaceService
 
 
 @pytest.fixture(scope='module')
@@ -120,3 +123,84 @@ def test_pending_answer_review_changes_footer_from_queue_to_actual_model_and_ter
     MainWindow._update_analysis_activity(app)
     assert app.analysis_indicator.text() == 'AI · 空闲'
     assert notices[-1] == '复核完成，仍需确认安排。'
+
+
+def test_pending_tour_checks_real_evidence_and_waits_for_user_choice_and_persistence(qt, tmp_path, monkeypatch):
+    service = WorkspaceService(tmp_path)
+    rows = [
+        {'id': 'unknown', 'title': '日期未知的材料', 'fields': {'kind': 'event'}, 'default_ready': False,
+         'question': '你知道提交时间吗？'},
+        {'id': 'choice', 'title': '两场材料评审', 'fields': {'kind': 'event'}, 'default_ready': False,
+         'evidence': [{'id': 'source', 'version': 1}],
+         'candidates': [{'date': '2032-05-08', 'time': '14:30'}, {'date': '2032-05-12', 'time': '09:00'}]},
+    ]
+    calls = []
+    issued = []
+    allow_write = False
+
+    def resolve(identifier, action, fields):
+        issued.append((identifier, action, fields['date']))
+        if not allow_write:
+            raise OSError('模拟写入失败')
+        updated = service.save_event({'title': rows[1]['title'], 'kind': 'event', **fields})
+        rows.pop(1)
+        return updated
+
+    monkeypatch.setattr(service, 'pending', lambda: list(rows))
+    monkeypatch.setattr(service, 'evidence_for_refs', lambda refs: [] if not refs else [
+        {'title': '群公告', 'text': '材料评审分为 2032-05-08 下午和 2032-05-12 上午。'}])
+    monkeypatch.setattr(service, 'resolve_pending', resolve)
+    window = MainWindow(service, startup=False)
+
+    def wait(predicate):
+        deadline = monotonic() + 3
+        while not predicate() and monotonic() < deadline:
+            qt.processEvents()
+            QTest.qWait(5)
+        assert predicate()
+
+    def dismiss_evidence(expected):
+        dialog = qt.activeModalWidget()
+        if not dialog:
+            QTimer.singleShot(20, lambda: dismiss_evidence(expected))
+            return
+        calls.append(any(expected in label.text() for label in dialog.findChildren(QLabel)))
+        dialog.accept()
+
+    try:
+        window.show()
+        page = window.calendar
+        page.start_pending_guide(lambda stage, text: calls.append((stage, text)))
+        wait(lambda: page.pending_guide.stage == 'evidence')
+        wait(lambda: window.ui_guidance.overlay.target is page.pending_controls['unknown']['evidence'])
+
+        page.pending_controls['unknown']['evidence'].click()
+        QTimer.singleShot(30, lambda: dismiss_evidence('暂无可读取的来源'))
+        wait(lambda: page.pending_guide.stage == 'missing')
+        assert True in calls and '先保留待定' in calls[-1][1]
+        assert not issued and not service.schedule()
+
+        page.pending_controls['choice']['evidence'].click()
+        QTimer.singleShot(30, lambda: dismiss_evidence('材料评审分为'))
+        wait(lambda: page.pending_guide.stage == 'decision')
+        wait(lambda: window.ui_guidance.overlay.target is page.pending_controls['choice']['choices'])
+        assert '由你选择' in calls[-1][1] and not issued
+
+        def click_choice():
+            choices = page.pending_controls['choice']['choices'].findChildren(QPushButton)
+            next(item for item in choices if '2032-05-12' in item.text()).click()
+
+        click_choice()
+        wait(lambda: page.pending_guide.stage == 'error' and 'calendar' not in window.jobs)
+        assert '原待定仍保留' in calls[-1][1]
+        wait(lambda: page.pending_cards['choice'].isVisible())
+        assert not service.schedule()
+        allow_write = True
+        click_choice()
+        wait(lambda: page.pending_guide.stage == 'closed')
+        assert issued == [('choice', 'accept', '2032-05-12')] * 2
+        assert '已保存日程' in calls[-1][1] and service.schedule()[0]['date'] == '2032-05-12'
+        assert [row['id'] for row in rows] == ['unknown']
+    finally:
+        window.close()
+        wait(lambda: not window.jobs)

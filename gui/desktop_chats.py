@@ -1,7 +1,7 @@
 from collections import OrderedDict
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QImage, QImageReader, QPainter, QPixmap, QTextDocument
 from PySide6.QtWidgets import QAbstractItemView, QDialog, QLineEdit, QListView, QScrollArea, QSplitter, QTextBrowser, QWidget
 
@@ -15,6 +15,8 @@ CATEGORY = {"group": "群聊", "private": "私聊", "service": "订阅与服务"
 
 
 class ChatsPage(QSplitter):
+    selection_edited = Signal()
+
     def __init__(self, app):
         super().__init__(Qt.Orientation.Horizontal)
         self.app = app
@@ -276,6 +278,7 @@ class ChatsPage(QSplitter):
             self.manual_selection.add(session_id)
             self.exclude_selection.discard(session_id)
         self._sync_selection()
+        self.selection_edited.emit()
 
     def _select_tag(self, tag):
         if tag in self.active_tags:
@@ -285,6 +288,7 @@ class ChatsPage(QSplitter):
             self.exclude_selection.difference_update(row["id"] for row in self.rows if tag in self._tags(row))
         self.tag_buttons[tag].setChecked(tag in self.active_tags)
         self._sync_selection()
+        self.selection_edited.emit()
         if hasattr(self.service, 'save_active_tags'):
             self.service.save_active_tags(self.active_tags)
 
@@ -317,6 +321,7 @@ class ChatsPage(QSplitter):
     def _select_visible(self):
         self.manual_selection.update(row["id"] for row in self.model.rows)
         self._sync_selection()
+        self.selection_edited.emit()
 
     def _clear_selected(self):
         self.active_tags.clear()
@@ -325,6 +330,7 @@ class ChatsPage(QSplitter):
         for item in self.tag_buttons.values():
             item.setChecked(False)
         self._sync_selection()
+        self.selection_edited.emit()
         if hasattr(self.service, 'save_active_tags'):
             self.service.save_active_tags(())
 
@@ -362,6 +368,8 @@ class ChatsPage(QSplitter):
             cached = self.avatar_cache.get(row["id"])
             if cached and not row.get("avatar"):
                 row["avatar"] = cached
+            if row['id'] == self.active_session:
+                self._update_chat_heading(row)
         self._apply_filter()
         if not self.active_session and self.model.rows:
             self.session_list.setCurrentIndex(self.model.index(0))
@@ -448,6 +456,18 @@ class ChatsPage(QSplitter):
             return
         row = current.data(Qt.ItemDataRole.UserRole)
         self.active_session = row["id"]
+        self._update_chat_heading(row)
+        self.chat_empty.hide()
+        self.track_button.setEnabled(True)
+        self.archive_button.setEnabled(True)
+        self.messages.setVisible(True)
+        self.messages.setPlainText("正在读取消息…")
+        self.more.hide()
+        self.latest.hide()
+        self.preview_is_older = False
+        self._request_preview(row["id"])
+
+    def _update_chat_heading(self, row):
         self.chat_title.setText(row.get("title") or row["id"])
         tags = row.get("tags") or []
         if isinstance(tags, str):
@@ -458,15 +478,6 @@ class ChatsPage(QSplitter):
         caption.extend(str(tag) for tag in tags)
         self.chat_subtitle.setText("  ·  ".join(caption))
         self._paint_chat_avatar(row)
-        self.chat_empty.hide()
-        self.track_button.setEnabled(True)
-        self.archive_button.setEnabled(True)
-        self.messages.setVisible(True)
-        self.messages.setPlainText("正在读取消息…")
-        self.more.hide()
-        self.latest.hide()
-        self.preview_is_older = False
-        self._request_preview(row["id"])
 
     def _paint_chat_avatar(self, row, image_data=None):
         source = image_data or row.get("avatar")

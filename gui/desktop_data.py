@@ -2,7 +2,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from time import time
 
-from PySide6.QtCore import QDate, Qt
+from PySide6.QtCore import QDate, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QCheckBox, QDateEdit, QDialog, QFileDialog, QFormLayout, QLineEdit, QSpinBox,
     QGridLayout, QProgressBar, QStackedWidget, QWidget,
@@ -68,6 +68,12 @@ class Scope(QWidget):
 
 
 class DataPage(QWidget):
+    tracking_submitted = Signal()
+    tracking_result = Signal(object, str)
+    refresh_submitted = Signal()
+    refresh_result = Signal(object, str)
+    recheck_progress = Signal(str, str)
+
     def __init__(self, app):
         super().__init__()
         self.app = app
@@ -259,10 +265,10 @@ class DataPage(QWidget):
         layout.addLayout(tracks_bar)
         self.recheck_estimate_note = label('', 'small', True)
         self.recheck_estimate_note.hide()
-        self.recheck_range.currentIndexChanged.connect(self.recheck_estimate_note.hide)
+        self.recheck_range.currentIndexChanged.connect(self._invalidate_recheck_estimate)
         if hasattr(self, 'review_check'):
-            self.review_check.toggled.connect(self.recheck_estimate_note.hide)
-            self.economy_check.toggled.connect(self.recheck_estimate_note.hide)
+            self.review_check.toggled.connect(self._invalidate_recheck_estimate)
+            self.economy_check.toggled.connect(self._invalidate_recheck_estimate)
         layout.addWidget(self.recheck_estimate_note)
         self.tracks_layout = box(spacing=8)
         layout.addLayout(self.tracks_layout)
@@ -436,7 +442,13 @@ class DataPage(QWidget):
             self.app.notice("请先明确选择追踪的读取范围。", True)
             self.track_scope.mode.setFocus()
             return
-        self.app.run("开启追踪", lambda: self.app.analysis_call(self.service.start_tracking, ids, scope), self._tracking_started, "tracking")
+
+        def fail(error):
+            self.tracking_result.emit({}, error or "开启追踪失败")
+
+        if self.app.run("开启追踪", lambda: self.app.analysis_call(self.service.start_tracking, ids, scope),
+                        self._tracking_started, "tracking", fail):
+            self.tracking_submitted.emit()
 
     def _tracking_started(self, result):
         self.finish_analysis_progress(result or {})
@@ -445,6 +457,7 @@ class DataPage(QWidget):
         self.reload()
         self.app.reload_sessions()
         self.app.calendar.reload()
+        self.tracking_result.emit(result or {}, '')
 
     def start_export(self):
         ids = self.app.selected_sessions()
@@ -789,9 +802,14 @@ class DataPage(QWidget):
     def _resume(self, row, from_now):
         self.app.run("恢复追踪", lambda: self.app.analysis_call(self.service.resume_tracking, row["id"], from_now), self._tracking_started, "tracking")
 
+    def _invalidate_recheck_estimate(self):
+        self.recheck_estimate_note.hide()
+        self.recheck_progress.emit('estimate', '范围或分析选项已更新。请重新估算复查用量。')
+
     def _estimate_recheck(self):
         if not self.app.connection.get('connected'):
             self.app.notice('请先连接微信账号。', True)
+            self.recheck_progress.emit('estimate', '请先在「微信连接」连接账号，再回来估算。')
             return
         account, days = self.app.account_id(), self.recheck_range.currentData()
         options = self.service.analysis_options()
@@ -805,22 +823,56 @@ class DataPage(QWidget):
                     f'{result["total_high"]:,} Token · 含检索、输出及当前复核设置')
             self.recheck_estimate_note.setText(text)
             self.recheck_estimate_note.show()
+            if result['messages']:
+                self.recheck_progress.emit('confirm', text)
+            else:
+                self.recheck_progress.emit('empty', '这个范围没有已分析的消息。可以换个范围重新估算。')
 
-        self.app.run('估算复查用量', lambda: self.service.estimate_recheck(days), show, 'recheck-estimate')
+        def failed(message):
+            self.recheck_progress.emit('estimate', f'估算未完成 · {message}。可重试。')
+
+        if self.app.run('估算复查用量', lambda: self.service.estimate_recheck(days), show, 'recheck-estimate', failed):
+            self.recheck_progress.emit('waiting', '正在估算。收到结果后，我会告诉你能不能继续。')
 
     def _recheck(self):
         if not self.app.connection.get('connected'):
             self.app.notice('请先连接微信账号。', True)
+            self.recheck_progress.emit('estimate', '请先连接微信账号，再复查。')
             return
         days = self.recheck_range.currentData()
-        self.app.run('复查已分析消息', lambda: self.app.analysis_call(self.service.recheck, days),
-                     self.app.refreshed, 'refresh')
+
+        def complete(result):
+            self.app.refreshed(result)
+            result = result or {}
+            if result.get('errors') or result.get('analysis_wait') or result.get('analysis_paused'):
+                self.recheck_progress.emit('result', '本轮复查已结束，仍有待处理步骤。请看数据页的分析状态。')
+            else:
+                self.recheck_progress.emit('result', '本轮复查已结束。请在数据页查看结果。')
+
+        def failed(message):
+            self.recheck_progress.emit('confirm', f'复查未完成 · {message}。可重试。')
+
+        started = self.app.run('复查已分析消息', lambda: self.app.analysis_call(self.service.recheck, days),
+                               complete, 'refresh', failed)
+        if started:
+            self.recheck_progress.emit('running', '复查已启动。当前同步和分析阶段会在数据页持续更新。')
+        elif 'refresh' in self.app.jobs:
+            self.recheck_progress.emit('confirm', '已有刷新或复查任务正在运行。等它结束后可再次点击。')
 
     def refresh(self, ids=None, *, finished=None, failed=None):
         def complete(result):
             self.app.refreshed(result)
+            self.refresh_result.emit(result or {}, '')
             if finished:
                 finished(result)
 
-        return self.app.run("刷新追踪", lambda: self.app.analysis_call(self.service.refresh, ids, True),
-                            complete, "refresh", failed)
+        def fail(error):
+            self.refresh_result.emit({}, error or "刷新失败")
+            if failed:
+                failed(error)
+
+        started = self.app.run("刷新追踪", lambda: self.app.analysis_call(self.service.refresh, ids, True),
+                               complete, "refresh", fail)
+        if started:
+            self.refresh_submitted.emit()
+        return started

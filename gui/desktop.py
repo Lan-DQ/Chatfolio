@@ -5,12 +5,13 @@ import re
 import sys
 import traceback
 
-from PySide6.QtCore import QObject, QSize, Qt, QTimer, QUrl, Signal, QPropertyAnimation, QEasingCurve
+from PySide6.QtCore import QObject, QSettings, QSize, Qt, QTimer, QUrl, Signal, QPropertyAnimation, QEasingCurve
 from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
-from PySide6.QtWidgets import QApplication, QDialog, QFrame, QGraphicsOpacityEffect, QMainWindow, QPlainTextEdit, QProgressBar, QSplitter, QStackedWidget, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QFrame, QGraphicsOpacityEffect, QMainWindow, QPlainTextEdit, QProgressBar, QScrollArea, QSplitter, QStackedWidget, QWidget
 
+from gui.desktop_ai_guidance import UiGuidance
 from gui.desktop_appearance import app_icon, appearance, apply_theme, nav_ink, palette, reduce_motion
-from gui.desktop_assistant import AssistantPanel, bundled_assistant
+from gui.desktop_assistant import AssistantPanel
 from gui.desktop_motion import SlidingChoices
 from gui.desktop_onboarding import Onboarding
 from gui.desktop_help import HelpDialog
@@ -53,7 +54,7 @@ class MainWindow(QMainWindow):
         self.pending_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wechat-pending")
         self.review_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wechat-review")
         self.ofm_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="wechat-ofm")
-        self.assistant_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chatfolio-assistant")
+        self.assistant_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="chatfolio-assistant")
         self.analysis_dialog = None
         self.dispatch = Dispatch(self)
         self.dispatch.finished.connect(self._finished, Qt.ConnectionType.QueuedConnection)
@@ -95,13 +96,19 @@ class MainWindow(QMainWindow):
         self.calendar = CalendarPage(self)
         self.stacks.addWidget(self.calendar)
         self.plugin_host = PluginHost(getattr(service, 'data_root', None), controller=self)
-        self.assistant_manifest = None
-        assistant = bundled_assistant() if self.plugin_host.library is not None else None
-        if assistant:
-            manifest, factory = assistant
-            self.assistant_manifest = manifest
-            self.plugin_host.register_view(manifest['view'], lambda _: AssistantPanel(self, factory(self.service)),
-                                           bundled=manifest)
+        self.assistant_panel = None
+        self.assistant_sidebar = QWidget()
+        self.assistant_sidebar.setObjectName('pluginSidebar')
+        self.assistant_sidebar.setMinimumWidth(300)
+        self.assistant_layout = box(self.assistant_sidebar, margins=(10, 10, 12, 10), spacing=8)
+        assistant_header = box(horizontal=True)
+        assistant_header.addWidget(label('Chatfolio 助手', 'section'), 1)
+        self.assistant_resume = button('回到新手教程', self.resume_onboarding, 'quiet')
+        self.assistant_resume.hide()
+        assistant_header.addWidget(self.assistant_resume)
+        assistant_header.addWidget(button('收起', self.close_assistant, 'quiet'))
+        self.assistant_layout.addLayout(assistant_header)
+        self.assistant_sidebar.hide()
         self.stacks.currentChanged.connect(self._set_plugin_surface)
         self.dispatch.analysis_progress.connect(self.data_page.analysis_progress)
         self.dispatch.analysis_progress.connect(self._analysis_calendar_progress)
@@ -115,10 +122,9 @@ class MainWindow(QMainWindow):
         self.status = label("就绪", "small", True)
         self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         footer.addWidget(self.status, 1)
-        if self.assistant_manifest:
-            self.assistant_launcher = button('群聊助手', self.open_assistant, 'quiet', 'chat')
-            self.assistant_launcher.setToolTip('在右侧打开群聊助手')
-            footer.addWidget(self.assistant_launcher)
+        self.assistant_launcher = button('AI 助手', self.open_assistant, 'quiet', 'chat')
+        self.assistant_launcher.setToolTip('在右侧打开 Chatfolio 助手')
+        footer.addWidget(self.assistant_launcher)
         footer.addWidget(self.plugin_host.page_launcher)
         footer.addWidget(self.plugin_host.launcher)
         self.update_checker = UpdateChecker(self)
@@ -135,14 +141,34 @@ class MainWindow(QMainWindow):
         footer.addWidget(self.spinner)
         inner_layout.addLayout(footer)
         self.workspace_splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.workspace_splitter.addWidget(inner)
+        # Wide calendar and settings pages can scroll when the user widens the assistant.
+        workspace_view = QScrollArea()
+        workspace_view.setWidgetResizable(True)
+        workspace_view.setFrameShape(QFrame.Shape.NoFrame)
+        workspace_view.setMinimumWidth(360)
+        workspace_view.setWidget(inner)
+        inner.setAutoFillBackground(False)
+        workspace_view.viewport().setAutoFillBackground(False)
+        self.workspace_splitter.addWidget(workspace_view)
         self.workspace_splitter.addWidget(self.plugin_host)
+        self.workspace_splitter.addWidget(self.assistant_sidebar)
         self.workspace_splitter.setChildrenCollapsible(False)
-        self.workspace_splitter.setSizes([920, 315])
+        self.workspace_splitter.setSizes([920, 315, 345])
         self.workspace_splitter.setStretchFactor(0, 1)
         self.workspace_splitter.setStretchFactor(1, 0)
+        self.workspace_splitter.setStretchFactor(2, 0)
+        self.workspace_splitter.setHandleWidth(12)
+        assistant_handle = self.workspace_splitter.handle(2)
+        assistant_handle.setToolTip('左右拖动，调整助手宽度')
+        grip = label('⋮', 'muted')
+        grip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        grip.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        box(assistant_handle).addWidget(grip)
+        self.layout_settings = QSettings('Chatfolio', 'WindowLayout')
+        self.workspace_splitter.splitterMoved.connect(self._remember_assistant_width)
         frame.addWidget(self.workspace_splitter, 1)
         self._set_plugin_surface(self.stacks.currentIndex())
+        self.ui_guidance = UiGuidance(self)
 
         self._shortcuts()
         self.show_page(0)
@@ -356,6 +382,9 @@ class MainWindow(QMainWindow):
             self.brand_logo.setPixmap(artwork.pixmap(38, 38))
 
     def show_appearance(self):
+        active = self.stacks.currentWidget()
+        if isinstance(active, AppearanceDialog):
+            return active
         dialog = AppearanceDialog(self)
         def apply(result):
             if result == QDialog.DialogCode.Accepted:
@@ -366,7 +395,9 @@ class MainWindow(QMainWindow):
                 self.calendar.refresh_illustration()
                 self.show_page(self._main_page)
                 self.chats.refresh_theme()
+            dialog.report_theme_result(result)
         self.present_panel(dialog, apply)
+        return dialog if self.stacks.currentWidget() is dialog else None
 
     def show_profile(self, _checked=False, *, after=None, guided=False):
         account = self.account_id()
@@ -426,9 +457,9 @@ class MainWindow(QMainWindow):
             pool = self.pending_pool
         elif isinstance(channel, str) and channel.startswith("pending-review:"):
             pool = self.review_pool
-        elif channel == 'api' or isinstance(channel, str) and channel.startswith('ofm-'):
+        elif channel in ('api', 'assistant-verify') or isinstance(channel, str) and channel.startswith('ofm-'):
             pool = self.ofm_pool
-        elif channel == 'chat-assistant':
+        elif isinstance(channel, str) and (channel == 'chat-assistant' or channel.startswith('chat-assistant:')):
             pool = self.assistant_pool
         else:
             pool = self.read_pool if channel in fast_reads else self.pool
@@ -507,29 +538,82 @@ class MainWindow(QMainWindow):
     def show_onboarding(self):
         if self.onboarding is None:
             self.onboarding = Onboarding(self)
+        self.close_assistant()
+        self.assistant_resume.hide()
         self.onboarding.start()
 
-    def show_plugins(self):
-        self.present_panel(PluginDialog(self))
+    def resume_onboarding(self):
+        self.close_assistant()
+        if self.onboarding:
+            self.onboarding.resume()
 
-    def open_assistant(self):
-        manifest = self.assistant_manifest
-        if not manifest:
+    def show_plugins(self):
+        active = self.stacks.currentWidget()
+        if isinstance(active, PluginDialog):
+            return active
+        dialog = PluginDialog(self)
+        self.present_panel(dialog)
+        return dialog if self.stacks.currentWidget() is dialog else False
+
+    def assistant_ready(self):
+        ready = getattr(self.service, 'assistant_ready', None)
+        return bool(ready and ready())
+
+    def assistant_configured(self):
+        routes = getattr(self.service, 'analysis_routes', None)
+        return bool(routes and routes())
+
+    def refresh_assistant_readiness(self):
+        if self.assistant_panel:
+            self.assistant_panel.refresh_readiness()
+        if self.onboarding and self.onboarding.isVisible():
+            self.onboarding.refresh()
+
+    def verify_assistant_readiness(self):
+        verify = getattr(self.service, 'verify_assistant_connection', None)
+        if not verify or self.assistant_ready() or not self.assistant_configured() or 'assistant-verify' in self.jobs:
             return
-        key = manifest['id']
-        try:
-            current = self.plugin_host.library.entries().get(key)
-            if current is None:
-                self.plugin_host.library.install(manifest)
-                self.plugin_host.reload()
-        except (ValueError, OSError) as error:
-            self.notice(f'无法打开群聊助手 · {error}', True)
-            return
-        if not self.plugin_host.open(key):
-            self.show_plugins()
-            self.notice('群聊助手已停用，可以从「已安装」重新启用。')
+        def checked(ready):
+            if not ready:
+                self.notice('暂未接通 AI。请在「AI 与接口」测试连接或更换路由。', True)
+            self.refresh_assistant_readiness()
+        self.run('验证已设置的 AI', verify, checked, 'assistant-verify', lambda _: checked(False))
+        self.refresh_assistant_readiness()
+
+    def open_assistant(self, *, from_onboarding=False):
+        if self.assistant_panel is None:
+            self.assistant_panel = AssistantPanel(self)
+            self.assistant_layout.addWidget(self.assistant_panel, 1)
+        if from_onboarding:
+            self.assistant_resume.show()
+            if not self.assistant_panel.turns and not self.assistant_panel.prompt.text():
+                self.assistant_panel.prompt.setText('教我怎么连接微信，再追踪一个群')
+        self.plugin_host.hide()
+        was_hidden = self.assistant_sidebar.isHidden()
+        self.assistant_sidebar.show()
+        if was_hidden:
+            available = self.workspace_splitter.width() - self.workspace_splitter.handleWidth()
+            default_width = min(440, round(available * 0.36))
+            preferred = self.layout_settings.value('assistantWidth', default_width, type=int)
+            self.workspace_splitter.setSizes([max(1, available - preferred), 0, preferred])
+        self.verify_assistant_readiness()
+        self.refresh_assistant_readiness()
+        if self.assistant_ready():
+            self.assistant_panel.setFocus()
         else:
-            self.plugin_host.views.currentWidget().setFocus()
+            self.assistant_panel.setup_button.setFocus()
+
+    def _remember_assistant_width(self, _position, index):
+        if index == 2 and self.assistant_sidebar.isVisible():
+            self.layout_settings.setValue('assistantWidth', self.assistant_sidebar.width())
+
+    def close_assistant(self):
+        if self.assistant_panel is not None:
+            self.assistant_panel.stop_plugin_tour()
+        self.assistant_sidebar.hide()
+        guidance = getattr(self, 'ui_guidance', None)
+        if guidance:
+            guidance.clear()
 
     def _set_plugin_surface(self, index):
         self.plugin_host.set_page(HOST_PAGES[index] if 0 <= index < len(HOST_PAGES) else None)
@@ -571,10 +655,7 @@ class MainWindow(QMainWindow):
             elif target == 'plugins':
                 self.show_plugins()
             elif target == 'assistant':
-                if self.assistant_manifest:
-                    self.open_assistant()
-                else:
-                    self.notice('这个构建没有附带群聊助手。', True)
+                self.open_assistant()
             else:
                 self.show_page({'chats': 0, 'tracking': 1, 'archive': 1, 'calendar': 2}[target])
                 if target in ('tracking', 'archive'):
@@ -583,6 +664,7 @@ class MainWindow(QMainWindow):
         self.present_panel(dialog, navigate)
 
     def finish_onboarding(self):
+        self.assistant_resume.hide()
         preferences = getattr(self.service, 'preferences', None)
         if preferences is not None:
             try:
@@ -647,26 +729,71 @@ class MainWindow(QMainWindow):
 
     def show_connection(self, _checked=False, *, guided=False, after=None):
         if self._connection_dialog:
+            dialog = self._connection_dialog
+            if guided and self.stacks.currentWidget() is dialog:
+                if after and after not in self._connection_listeners:
+                    self._connection_listeners.append(after)
+                dialog.show_setup_guide()
+                return True
             return False
         if "connection" in self.jobs:
             self.notice("正在检测或连接微信，请稍候。")
             return False
         dialog = ConnectionDialog(self, guided=guided)
         self._connection_dialog = dialog
+        listeners = self._connection_listeners = [after] if after else []
         def finished(_):
             self._connection_dialog = None
-            if after:
-                after()
+            self._connection_listeners = []
+            for callback in listeners:
+                callback()
         self.present_panel(dialog, finished)
         return True
 
-    def show_api(self, _checked=False, *, after=None, guided=False):
+    def show_api(self, _checked=False, *, after=None, guided=False, route_goal='', opened=None, still_current=None,
+                 progress=None):
+        def outcome(success, message):
+            if opened and (still_current is None or still_current()):
+                opened(success, message)
+
+        def apply_goal(dialog):
+            dialog.start_route_guide(route_goal, progress)
+            if route_goal == 'manage':
+                dialog._show_routes()
+            page = self.stacks.currentWidget()
+            expected = '备用路由' if route_goal == 'manage' else 'AI 与接口'
+            success = page is not None and page.windowTitle() == expected
+            outcome(success, f'已打开「{expected}」。' if success else f'未能打开「{expected}」。请关闭当前设置后重试。')
+
+        if route_goal:
+            if still_current is not None and not still_current():
+                return False
+            current = self.stacks.currentWidget()
+            if isinstance(current, ApiDialog):
+                apply_goal(current)
+                return True
+            if current is not None and current.windowTitle() == '备用路由':
+                manage = route_goal == 'manage'
+                outcome(manage, '「备用路由」已打开。' if manage else '请先关闭备用路由列表，再回到「AI 与接口」继续配置。')
+                return manage
+            if 'api_settings' in self.jobs:
+                outcome(False, '已有一次 AI 设置正在打开。页面出现后可以继续配置。')
+                return False
+
         def show(settings):
+            if still_current is not None and not still_current():
+                return
             dialog = ApiDialog(self, settings, guided=guided)
-            self.present_panel(dialog, lambda _: after(bool(dialog.settings.get('has_key'))) if after else None)
+            self.present_panel(dialog, lambda _: after(self.assistant_ready()) if after else None)
+            if route_goal:
+                if self.stacks.currentWidget() is dialog:
+                    apply_goal(dialog)
+                else:
+                    outcome(False, '未能打开「AI 与接口」。请先处理当前页面，再说「打开 AI 设置」。')
 
         def failed(message):
             self.notice(message, True)
+            outcome(False, f'未能打开「AI 与接口」 · {message}')
             if after:
                 after(False)
         if guided and 'api_settings' in self.jobs:
@@ -869,6 +996,8 @@ class MainWindow(QMainWindow):
         self.update_checker.stop()
         self.live_chat_timer.stop()
         self.plugin_host.dispose()
+        if self.assistant_panel:
+            self.assistant_panel.dispose()
         if self.jobs:
             if not self.closing:
                 self.closing = True

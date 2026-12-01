@@ -80,7 +80,12 @@ def _token_sum(rows):
     return sum(row.get('input_tokens', 0) + row.get('output_tokens', 0) for row in rows)
 
 
-def _local_timing(rows, timings):
+def _add_usage(target, usage):
+    for field, value in usage.items():
+        target[field] = target.get(field, 0) + value
+
+
+def _local_timing(rows, timings, purposes):
     out = {}
     for provider, model, elapsed, failed, limited, count, output, output_seconds in timings:
         key = provider_model(provider, model)
@@ -92,11 +97,16 @@ def _local_timing(rows, timings):
         row['duration'] = elapsed
         row['limits'] = limited
         row['timed'] = count
+        analysis = row.setdefault('local_purposes', {}).setdefault('analysis', {})
+        extra = max(0, count - analysis.get('requests', 0))
+        if extra:
+            missing = {'requests': extra, 'unreported_requests': extra}
+            _add_usage(analysis, missing)
+            _add_usage(purposes.setdefault('analysis', {}), missing)
         if row['source'] == '工作台记录':
-            extra = max(0, count - row.get('requests', 0))
             row['unreported_requests'] = row.get('unreported_requests', 0) + extra
             row['failed'] = failed
-            row['requests'] = max(row.get('requests', 0), count)
+            row['requests'] = row.get('requests', 0) + extra
         if output_seconds:
             row['request_speed'] = output / output_seconds
 
@@ -169,10 +179,12 @@ def _live_limits(service, routes, statuses, names):
     return sorted(limits, key=lambda row: row['until'])
 
 
-def build_dashboard(service, day):
+def build_dashboard(service, day, *, account=None):
     chosen = date.fromisoformat(day)
-    account = service._account
-    local, timings, wall = service.usage.daily(account, *_range_day(chosen))
+    if account is None:
+        account = service._account or ''
+    begin, end = _range_day(chosen)
+    local, timings, wall = service.usage.daily(account, begin, end)
     routes = service.analysis_routes()
     ofm = service.ofm_standalone
     needs_ofm = (ofm.data_dir / 'settings.json').is_file()
@@ -189,13 +201,21 @@ def build_dashboard(service, day):
             history, recent, names = ledger.result(), tail.result(), catalog.result()
             statuses = {key: task.result() for key, task in account_jobs.items()}
     gateway = _gateway_models(history)
-    rows = _mix(local, gateway.get(day, {}))
-    _local_timing(rows, timings)
+    rows = _mix(((provider, model, usage) for provider, model, _, _, usage in local), gateway.get(day, {}))
+    purposes = {}
+    unlinked_assistant_requests = 0
+    for provider, model, purpose, unlinked, usage in local:
+        model_purposes = rows[provider_model(provider, model)].setdefault('local_purposes', {})
+        unlinked_assistant_requests += unlinked
+        _add_usage(purposes.setdefault(purpose, {}), usage)
+        _add_usage(model_purposes.setdefault(purpose, {}), usage)
+    _local_timing(rows, timings, purposes)
     graph = {}
     local_trend = {}
     trend_start, _ = _range_day(chosen - timedelta(days=13))
     _, trend_end = _range_day(chosen)
-    for key, provider, model, value in service.usage.trend(account, trend_start, trend_end):
+    for key, provider, model, value in service.usage.trend(account, trend_start, trend_end,
+                                                          include_unlinked_assistant=True):
         if provider_model(provider.partition(':')[0], model) not in gateway.get(key, {}):
             local_trend[key] = local_trend.get(key, 0) + value
     for offset in range(14):
@@ -215,6 +235,7 @@ def build_dashboard(service, day):
         route_labels.append({'provider': provider, 'model': model,
                              'name': display_model(model, names) if provider in CHANNELS else model})
     return {'day': day, 'rows': ordered, 'routes': route_labels, 'limits': _live_limits(service, routes, statuses, names),
+            'purposes': purposes, 'unlinked_assistant_requests': unlinked_assistant_requests,
             'graph': graph, 'wall': wall, 'gateway_state': 'ready' if history is not None else 'unavailable' if needs_ofm else 'absent',
             'account_status_unavailable': [channel for channel, result in statuses.items() if result is None],
             'recent_available': recent is not None, 'latest_accounts': latest, 'names': names}

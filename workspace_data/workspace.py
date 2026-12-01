@@ -414,13 +414,15 @@ class Workspace:
             after = conn.execute(query + '> (?,?) ORDER BY m.sent_at,m.id LIMIT ?', params)
             return [decode(item) for item in (*reversed(before), row, *after)]
 
-    def search(self, account_id, query='', wxid=None, start=None, end=None, limit=20, *, only_self=False):
-        return self.search_rows(account_id, query, wxid, start, end, limit, files=False, only_self=only_self)
+    def search(self, account_id, query='', wxid=None, start=None, end=None, limit=20, *, only_self=False,
+               groups_only=False):
+        return self.search_rows(account_id, query, wxid, start, end, limit, files=False,
+                                only_self=only_self, groups_only=groups_only)
 
     def find_attachments(self, account_id, query='', wxid=None, start=None, end=None, limit=12):
         return self.search_rows(account_id, query, wxid, start, end, limit, files=True)
 
-    def search_rows(self, account, query, wxid, start, end, limit, *, files, only_self=False):
+    def search_rows(self, account, query, wxid, start, end, limit, *, files, only_self=False, groups_only=False):
         terms = str(query or '').split()[:8]
         sql = [CURRENT, """
             WHERE m.account=? AND (
@@ -434,6 +436,8 @@ class Workspace:
         if wxid:
             sql.append('AND m.wxid=?')
             args.append(wxid)
+        if groups_only:
+            sql.append("AND m.wxid LIKE '%@chatroom' AND m.status='present'")
         if start is not None:
             sql.append('AND m.sent_at>=?')
             args.append(timestamp(start))

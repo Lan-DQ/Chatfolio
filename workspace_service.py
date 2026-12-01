@@ -100,6 +100,7 @@ class WorkspaceService:
         self.calendar = Calendar(self.data_root / 'workspace.sqlite3')
         self.usage = UsageLedger(self.calendar.path)
         self.preferences = preferences or Preferences(self.data_root)
+        self._assistant_verification_lock = Lock()
         self.ofm_standalone = StandaloneOFM(_APP, self.data_root / "ofm-standalone")
         self._client_factory = client_factory
         self._provider_factory = provider_factory
@@ -1734,6 +1735,50 @@ class WorkspaceService:
             seen.add((provider, model))
         return routes
 
+    def _assistant_route_proof(self, provider, base_url, model, key=None):
+        if provider == 'ofm_standalone':
+            platform = model.partition('/')[0].strip()
+            key = self.preferences.get(f'assistant_ofm_revision:{platform}', '')
+            base_url = ''
+        else:
+            base_url = (_DEFAULT_URL if provider == 'deepseek' else base_url).rstrip('/')
+            if key is None:
+                key = self._saved_key_for_url(provider, base_url)
+        return sha256(json.dumps([provider, base_url, model.strip(), key]).encode()).hexdigest()
+
+    def assistant_ready(self):
+        proofs = self._assistant_tested_routes()
+        return any(self._assistant_route_proof(route['provider'], route['base_url'], route['model']) in proofs
+                   for route in self.analysis_routes())
+
+    def _assistant_tested_routes(self):
+        routes = self.preferences.get('assistant_tested_routes', [])
+        return routes if isinstance(routes, list) else []
+
+    def _mark_assistant_route(self, proof, verified):
+        with self._assistant_verification_lock:
+            previous = self._assistant_tested_routes()
+            if verified and proof not in previous:
+                self.preferences.update(assistant_tested_routes=[*previous[-15:], proof])
+            elif not verified and proof in previous:
+                self.preferences.update(assistant_tested_routes=[entry for entry in previous if entry != proof])
+
+    def invalidate_assistant_platform(self, platform):
+        if platform in OFM_CHANNELS:
+            self.preferences.update(**{f'assistant_ofm_revision:{platform}': uuid4().hex})
+
+    def verify_assistant_connection(self):
+        if self.assistant_ready():
+            return True
+        for route in self.analysis_routes()[:2]:
+            try:
+                self.test_api(route['base_url'], route['model'], provider=route['provider'])
+            except (RuntimeError, ValueError, OSError):
+                continue
+            if self.assistant_ready():
+                return True
+        return False
+
     def save_backup_routes(self, routes):
         configured = {(item['provider'], item['model']) for item in self.backup_routes()}
         keys = [(item['provider'], item['model']) for item in routes]
@@ -1775,10 +1820,11 @@ class WorkspaceService:
         if provider not in ('deepseek', 'custom'):
             raise ValueError('请选择可用的 AI 服务。')
         url = _DEFAULT_URL if provider == 'deepseek' else base_url.rstrip('/')
+        return self._provider_factory(url, model.strip(), key.strip() or self._saved_key_for_url(provider, url))
+
+    def _saved_key_for_url(self, provider, url):
         old_url, _, saved_key = self._classic_api(provider)
-        if not key and old_url.rstrip('/') == url:
-            key = saved_key
-        return self._provider_factory(url, model.strip(), key.strip())
+        return saved_key.strip() if old_url.rstrip('/') == url.rstrip('/') else ''
 
     def save_api(self, base_url, model, key='', *, provider=None):
         provider = provider or ('deepseek' if base_url.rstrip('/') == _DEFAULT_URL else 'custom')
@@ -1801,6 +1847,10 @@ class WorkspaceService:
 
     def test_api(self, base_url, model, key='', *, provider=None):
         provider = provider or ('deepseek' if base_url.rstrip('/') == _DEFAULT_URL else 'custom')
+        key = key.strip()
+        if not key and provider in ('deepseek', 'custom'):
+            key = self._saved_key_for_url(provider, _DEFAULT_URL if provider == 'deepseek' else base_url)
+        proof = self._assistant_route_proof(provider, base_url, model, key)
         client = self._make_provider(base_url, model, key, provider=provider)
         channel = self._usage_channel(provider, key.strip())
         def record(usage):
@@ -1811,6 +1861,12 @@ class WorkspaceService:
         except ProviderReplyError as exc:
             record(exc.usage)
             raise
+        except ProviderUnavailable as exc:
+            if exc.code in (401, 403, 404):
+                self._mark_assistant_route(proof, False)
+            raise
         if result.get('usage') is not None:
             record(result['usage'])
+        if result.get('ok') is True:
+            self._mark_assistant_route(proof, True)
         return result

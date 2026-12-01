@@ -1,6 +1,6 @@
 # Chatfolio 4
 
-把微信里的通知、资料和日程放进一个 Windows 工作台。群里消息太多时，打开右侧助手问一句。找到的答案可以点回原消息。
+把微信里的通知、资料和日程放进一个 Windows 工作台。群里消息太多时，可以用右侧的 AI 助手查，答案能点回原消息。遇到不会用的功能，也可以让助手在界面上指给你看。
 
 - **会话**可以浏览消息、找资料，也能按需要导出。
 - **数据**可以追踪常用群，把新消息交给 AI 整理成日程。
@@ -13,15 +13,14 @@
 
 第一次安装可以选目录。已经用过 3.x 的，在「软件更新」里检查，按提示覆盖原安装。原来的日程、设置和插件会随安装保留。[下载 Windows 版](https://github.com/Lan-DQ/Chatfolio/releases/latest)
 
-先从左下角「微信连接」连到自己的账号。要使用助手或自动分析，再到「AI 与接口」选一个第三方账号或 API。软件里的「使用指南」有每一步的操作方法。
+第一次打开会先教你接入 AI。连接成功后，可以打开内置的「AI 助手」问怎么用，也可以继续跟着「使用指南」操作。查消息和追踪会话前，需要在「微信连接」里连到自己的账号。
 
 ## 开发
 
-Windows 上使用 Python 3.12。在本仓库旁边放一份群聊助手源码 `Chatfolio-Chat-Assistant`。准备包含 `runtime`、`dll` 和 `resources` 的微信读取组件。第三方账号登录还需要用 `--ofm-runtime` 指定 OFM 运行时。
+Windows 上使用 Python 3.12。准备包含 `runtime`、`dll` 和 `resources` 的微信读取组件。第三方账号登录还需要用 `--ofm-runtime` 指定 OFM 运行时。
 
 ```powershell
 python -m pip install -r requirements.txt
-python -m pip install -e ../Chatfolio-Chat-Assistant
 npm ci --prefix scripts
 python windows_app.py
 python -m pytest -q

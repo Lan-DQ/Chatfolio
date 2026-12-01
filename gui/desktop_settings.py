@@ -55,6 +55,7 @@ class ConnectionDialog(QDialog):
         inner.addWidget(self.state)
         root.addWidget(pane)
         tip, guidance = card("intro", margins=(12, 9, 12, 9), spacing=5)
+        self._setup_intro = tip
         guidance.addWidget(label("如何捕获密钥", "section"))
         guidance.addWidget(label("先完全退出微信。点击「捕获密钥」，再重新打开微信并登录所选账号。密钥只用于在本机读取聊天数据库。", "muted", True))
         extra = label("若检测出了多个账号，用下拉选择你现在要连接的账号。没有检测到时，可在桌面微信的「设置 → 文件管理」核对存储路径，再返回此处点「浏览」。", "muted", True)
@@ -62,12 +63,7 @@ class ConnectionDialog(QDialog):
         guidance.addWidget(button("ⓘ  多账号或检测不到目录", lambda: extra.setVisible(extra.isHidden()), "quiet"),
                            alignment=Qt.AlignmentFlag.AlignLeft)
         guidance.addWidget(extra)
-        if guided:
-            tip.deleteLater()
-            self.setup_lesson = DialogGuide(self)
-            root.insertWidget(2, self.setup_lesson)
-        else:
-            root.addWidget(tip)
+        root.addWidget(tip)
         root.addStretch()
         actions = box(horizontal=True)
         actions.addWidget(button("关闭", self.reject, "quiet"))
@@ -87,6 +83,16 @@ class ConnectionDialog(QDialog):
         self.capture_monitor.setInterval(325)
         self.capture_monitor.timeout.connect(self._capture_status)
         self._load(window.connection, True)
+        if guided:
+            self.show_setup_guide()
+
+    def show_setup_guide(self):
+        if self.setup_lesson is None:
+            self._setup_intro.hide()
+            self.setup_lesson = DialogGuide(self)
+            self.layout().insertWidget(2, self.setup_lesson)
+            self.setup_lesson.show()
+        self._guide_connection()
 
     def _account_changed(self):
         self.key.clear()
@@ -276,6 +282,10 @@ class ApiDialog(QDialog):
         self.guide_platform_confirmed = None
         self.guide_api_confirmed = None
         self.guide_tested = None
+        self.guide_goal = ''
+        self.route_progress = None
+        self._route_lesson_connected = False
+        self.guide_backup_added = False
         self.ofm_timer = QTimer(self)
         self.ofm_timer.setInterval(2500)
         self.ofm_timer.timeout.connect(self._poll_ofm_login)
@@ -357,7 +367,8 @@ class ApiDialog(QDialog):
         outer.addStretch()
 
         actions = box(horizontal=True)
-        actions.addWidget(button('用量与路由', self._show_ofm_usage, 'quiet', 'data'))
+        self.usage_button = button('用量与路由', self._show_ofm_usage, 'quiet', 'data')
+        actions.addWidget(self.usage_button)
         self.route_button = button('备用路由', self._show_routes, 'quiet')
         actions.addWidget(self.route_button)
         actions.addStretch()
@@ -365,9 +376,12 @@ class ApiDialog(QDialog):
         self.check = button("测试连接", lambda: self._run(False))
         self.add_backup = button('加入备用', lambda: self._run(False, backup=True), 'quiet')
         self.save = button("保存", lambda: self._run(True), "primary")
+        self.guide_finish = button('完成 AI 配置', self.accept, 'chip')
+        self.guide_finish.hide()
         actions.addWidget(self.check)
         actions.addWidget(self.add_backup)
         actions.addWidget(self.save)
+        actions.addWidget(self.guide_finish)
         outer.addLayout(actions)
 
         active = settings.get("provider") or (
@@ -381,6 +395,7 @@ class ApiDialog(QDialog):
         if guided and not settings.get('has_key'):
             initial = 'ofm_standalone'
         self._provider_changed(initial if initial in self.channels else 'deepseek')
+        self._refresh_assistant_configuration()
 
     def _choose_provider(self, provider):
         self.guide_method_confirmed = True
@@ -388,6 +403,7 @@ class ApiDialog(QDialog):
             self.guide_platform_confirmed = None
             self.guide_api_confirmed = None
             self.guide_tested = None
+            self.guide_backup_added = False
         if provider == self.previous:
             self.channels[provider].setChecked(True)
             if provider == 'ofm_standalone' and not self._ofm_accounts.get(self.ofm_channel.currentData()):
@@ -481,43 +497,83 @@ class ApiDialog(QDialog):
         self.add_backup.setEnabled(allowed and bool(self.settings.get('has_key')))
         self._guide_ai()
 
+    def start_route_guide(self, goal, progress=None):
+        self.route_progress = progress
+        if self.guide_goal == goal and self.setup_lesson is not None:
+            self._route_step(self.setup_lesson.heading.text(), self.setup_lesson.detail.text())
+            return
+        self.guide_goal = goal
+        self.guide_backup_added = False
+        if self.setup_lesson is None:
+            self.setup_lesson = DialogGuide(self)
+            self.layout().insertWidget(3, self.setup_lesson)
+        if not self._route_lesson_connected:
+            self.setup_lesson.step_changed.connect(self._route_step)
+            self._route_lesson_connected = True
+        self.guide_method_confirmed = goal == 'manage'
+        self._guide_ai()
+
+    def _route_step(self, heading, detail):
+        if self.route_progress:
+            self.route_progress(heading, detail)
+
+    def _route_activity(self, heading, detail):
+        current = self.setup_lesson.heading.text() if self.setup_lesson else ''
+        counter, separator, _ = current.partition(' · ')
+        if separator and ' / ' in counter:
+            heading = f'{counter} · {heading}'
+        self._route_step(heading, detail)
+
     def _guide_ai(self, *_):
         lesson = self.setup_lesson
         if lesson is None or not hasattr(self, 'save') or not self.previous:
             return
+        if self.guide_backup_added:
+            lesson.step('第 4 / 4 步 · 已完成', '备用模型已保存。可以结束引导，或打开「备用路由」核对顺序。', self.guide_finish)
+            return
+        if self.guide_goal == 'manage':
+            lesson.step('第 1 / 2 步 · 打开备用路由', '点「备用路由」查看当前顺序。', self.route_button)
+            return
+        if self.guide_goal == 'backup' and self.guide_method_confirmed:
+            _, model, _ = self._values()
+            if model and self.previous == self.active and model == self.active_model_id:
+                lesson.step('第 2 / 4 步 · 选择另一个模型', '当前选中的是首位模型。选择一个不同的模型，或切换到另一个平台，再测试连接。',
+                            self.ofm_model if self.previous == 'ofm_standalone' else self.model, self.method_choices)
+                return
         if not self.guide_method_confirmed:
-            lesson.step('01 · 选择配置方式',
-                        '请点击要使用的方式。推荐用第三方应用模型在浏览器授权。已有 DeepSeek API Key 或兼容接口时，也可以继续使用对应的配置。',
-                        self.method_choices)
+            text = ('请选择备用模型所属的配置方式，再选一个和首位不同的模型。现有首位设置可以继续使用。'
+                    if self.guide_goal == 'backup' else
+                    '请点击要使用的方式。推荐用第三方应用模型在浏览器授权。已有 DeepSeek API Key 或兼容接口时，也可以继续使用对应的配置。')
+            lesson.step('第 1 / 4 步 · 选择配置方式', text, self.method_choices)
         elif self.previous == 'ofm_standalone':
             platform = self.ofm_channel.currentData()
             if self.guide_platform_confirmed != platform:
                 def confirmed():
                     self.guide_platform_confirmed = platform
                     self._guide_ai()
-                lesson.step('02 · 选择登录平台', '从 WorkBuddy 国内版、TRAE 或 QoderCN 中选择，然后确认。',
+                lesson.step('第 2 / 4 步 · 选择登录平台', '从 WorkBuddy 国内版、TRAE 或 QoderCN 中选择，然后确认。',
                             self.ofm_channel, action=('确认所选平台', confirmed))
             elif self.ofm_login:
-                lesson.step('03 · 在浏览器授权', '在浏览器完成授权后回到这里。关掉网页后，可取消等待或直接换平台。', self.status)
+                lesson.step('第 2 / 4 步 · 在浏览器授权', '在浏览器完成授权后回到这里。关掉网页后，可取消等待或直接换平台。', self.status)
             elif not self._ofm_accounts.get(platform):
-                lesson.step('03 · 打开网页登录', '点「登录账号」。软件会打开系统浏览器；在网页里授权，无需手填令牌。', self.login)
+                lesson.step('第 2 / 4 步 · 打开网页登录', '点「登录账号」。软件会打开系统浏览器；在网页里授权，无需手填令牌。', self.login)
             elif not self.ofm_model.currentData():
                 ready = self.ofm_model.count() > 1
-                lesson.step('04 · 选择账号模型',
+                lesson.step('第 2 / 4 步 · 选择账号模型',
                             '在下拉框选一个可用模型。' if ready else '正在读取可用模型。如果列表仍为空，可点「刷新模型清单」。',
                             self.ofm_model if ready else self.refresh_ofm)
             elif self.guide_tested != (self.previous, self._values()):
-                lesson.step('05 · 测试连接', '点「测试连接」。软件会发一条验证请求，等页面显示已验证工具调用。失败时请重试或选择另一个模型。', self.check)
+                lesson.step('第 3 / 4 步 · 测试连接', '点「测试连接」。软件会发一条验证请求，等页面显示已验证工具调用。失败时请重试或选择另一个模型。', self.check)
             else:
-                lesson.step('06 · 设置首位与备用', '点「设为首位响应」保存。再换一个可用模型，先测试连接，然后点「加入备用」。', self.save)
+                self._guide_save_step()
         else:
             key_present = bool(self.key.text().strip()) or bool(
                 (self.settings if self.previous == self.active else
                  self.settings.get('configured', {}).get(self.previous, {})).get('has_key'))
             if self.previous == 'custom' and not (self.url.text().strip() and self.model.text().strip()):
-                lesson.step('02 · 填写兼容接口', '填写接口地址和模型名，再填 API Key。', self.url, self.model)
+                lesson.step('第 2 / 4 步 · 填写兼容接口', '填写接口地址和模型名，再填 API Key。', self.url, self.model)
             elif not key_present:
-                lesson.step('02 · 填写 API Key', '把供应商发给你的 API Key 粘贴到「访问凭证」。', self.key)
+                lesson.step('第 2 / 4 步 · 填写 API Key', '把供应商发给你的 API Key 粘贴到「访问凭证」。', self.key)
             elif self.guide_api_confirmed != self._values():
                 def confirmed():
                     self.guide_api_confirmed = self._values()
@@ -526,12 +582,18 @@ class ApiDialog(QDialog):
                 title = '核对 DeepSeek 配置' if self.previous == 'deepseek' else '核对兼容接口'
                 credential = ('访问凭证留空时会使用已保存的 API Key。'
                               if not self.key.text().strip() else '测试时会使用当前填写的 API Key。')
-                lesson.step(f'02 · {title}', f'核对接口地址和模型。{credential}确认后再测试连接。',
+                lesson.step(f'第 2 / 4 步 · {title}', f'核对接口地址和模型。{credential}确认后再测试连接。',
                             self.url, self.model, self.key, action=('确认当前配置', confirmed))
             elif self.guide_tested != (self.previous, self._values()):
-                lesson.step('03 · 测试连接', '点「测试连接」发送一条验证请求，确认当前模型可调用。', self.check)
+                lesson.step('第 3 / 4 步 · 测试连接', '点「测试连接」发送一条验证请求，确认当前模型可调用。', self.check)
             else:
-                lesson.step('04 · 设为首位响应', '测试通过。点「设为首位响应」保存，之后的分析会使用当前设置。', self.save)
+                self._guide_save_step()
+
+    def _guide_save_step(self):
+        if self.guide_goal == 'backup':
+            self.setup_lesson.step('第 4 / 4 步 · 加入备用', '测试通过。点「加入备用」保存这个备用模型。', self.add_backup)
+        else:
+            self.setup_lesson.step('第 4 / 4 步 · 设为首位响应', '测试通过。点「设为首位响应」保存，之后的分析会优先使用这个模型。', self.save)
 
     def _show_routes(self):
         dialog = QDialog(self)
@@ -541,6 +603,10 @@ class ApiDialog(QDialog):
         layout.addWidget(label('备用路由', 'large'))
         layout.addWidget(label('首选模型可用时优先使用。同平台先由账号池选择有额度的账号，模型不可用时再按此顺序切换。', 'muted', True))
         layout.addWidget(label('在接口页选择模型后点「加入备用」。路由中的服务都可能接收本轮分析资料，并使用各自额度。', 'small', True))
+        lesson = DialogGuide(dialog) if self.guide_goal == 'manage' else None
+        if lesson is not None:
+            layout.addWidget(lesson)
+            lesson.step_changed.connect(self._route_step)
         listing = QListWidget()
         layout.addWidget(listing, 1)
         routes = list(self.service.backup_routes())
@@ -567,7 +633,11 @@ class ApiDialog(QDialog):
                 routes.pop(source)
             elif 0 <= source + by < len(routes):
                 routes[source], routes[source + by] = routes[source + by], routes[source]
+            else:
+                return
             render(max(source + by, 0))
+            if lesson is not None:
+                lesson.step('第 2 / 2 步 · 保存顺序', '顺序已在列表中调整。确认无误后，点「保存顺序」。', save_order)
 
         render()
         tools = box(horizontal=True)
@@ -575,13 +645,32 @@ class ApiDialog(QDialog):
         tools.addWidget(button('下移', lambda: move(1), 'quiet'))
         tools.addWidget(button('移出备用', lambda: move(0), 'quiet'))
         tools.addStretch()
-        tools.addWidget(button('取消', dialog.reject, 'quiet'))
-        tools.addWidget(button('保存顺序', dialog.accept, 'primary'))
+        cancel = button('取消', dialog.reject, 'quiet')
+        save_order = button('保存顺序', dialog.accept, 'primary')
+        tools.addWidget(cancel)
+        tools.addWidget(save_order)
         layout.addLayout(tools)
+        if lesson is not None:
+            if routes:
+                lesson.step('第 1 / 2 步 · 检查备用顺序', '选中一个模型，用「上移」或「下移」调整优先级，再保存顺序。', listing)
+            else:
+                lesson.step('第 1 / 2 步 · 还没有备用模型', '返回「AI 与接口」选择其他模型，测试通过后点「加入备用」。', cancel)
         def finished(result):
             if result == QDialog.DialogCode.Accepted:
+                def saved(_):
+                    self._show_status('备用顺序已保存。')
+                    if lesson is not None:
+                        self._route_step('第 2 / 2 步 · 已完成', '备用顺序已保存。')
+
+                def save_failed(message):
+                    self._show_status(message)
+                    if lesson is not None:
+                        self._route_step('第 2 / 2 步 · 保存顺序失败', message)
+
                 self.window.run('', lambda: self.service.save_backup_routes(routes),
-                                lambda _: self._show_status('备用顺序已保存。'), 'ofm-route-save', self._show_status)
+                                saved, 'ofm-route-save', save_failed)
+            elif lesson is not None:
+                self._route_step('已返回 AI 与接口', '这次调整未保存。可以重新打开「备用路由」。')
         if hasattr(self.window, 'present_panel'):
             self.window.present_panel(dialog, finished)
         else:
@@ -641,8 +730,15 @@ class ApiDialog(QDialog):
             def failed(message):
                 status.setText(message)
                 toggle.setEnabled(True)
-            self.window.run('', lambda: self.service.ofm_standalone.set_account_enabled(
-                channel, row['id'], not row.get('enabled', True)), lambda _: reload(), 'ofm-account-update', failed)
+            def update_account():
+                self.service.ofm_standalone.set_account_enabled(channel, row['id'], not row.get('enabled', True))
+                invalidate = getattr(self.service, 'invalidate_assistant_platform', None)
+                if invalidate:
+                    invalidate(channel)
+            def updated(_):
+                self._refresh_assistant_configuration()
+                reload()
+            self.window.run('', update_account, updated, 'ofm-account-update', failed)
 
         QTimer.singleShot(0, reload)
         def finished(_):
@@ -763,6 +859,7 @@ class ApiDialog(QDialog):
         if message:
             self.status.setText(message)
             self.status.show()
+            self._route_step('网页登录', message)
 
     def _cancel_ofm_login(self):
         self._end_ofm_login('已取消等待。可重新登录或选择其他平台。')
@@ -802,10 +899,18 @@ class ApiDialog(QDialog):
             self.status.setText("请填写接口地址和模型名。")
             self.status.show()
             return
+        if self.setup_lesson and (saving or backup) and self.guide_tested != (provider, (url, model, key)):
+            self.status.setText('请先点「测试连接」，等测试通过后再保存这个模型。')
+            self.status.show()
+            return
+        if not (saving or backup):
+            self.guide_tested = None
         for control in (self.check, self.save, self.login, self.add_backup, *self.channels.values()):
             control.setEnabled(False)
         self.status.setText('保存设置中…' if saving or backup else '发送一条验证请求…')
         self.status.show()
+        self._route_activity('正在保存设置' if saving or backup else '正在测试连接',
+                         '等软件返回结果，这一步会自动继续。')
 
         def end(message):
             self.status.setText(message)
@@ -824,20 +929,34 @@ class ApiDialog(QDialog):
                 self._paint_active_model()
                 end('已设为首位响应。可切换另一个模型，测试后点「加入备用」，再到「备用路由」调整顺序。')
                 if self.setup_lesson:
-                    self.setup_lesson.step('设置备用路由', '选择另一个可用模型，先测试连接，再点「加入备用」。已加入的模型可以在这里调整顺序。', self.route_button)
+                    self.setup_lesson.step('第 4 / 4 步 · AI 已接通', '首位模型已保存。可以完成配置，或另行添加备用模型。', self.guide_finish)
                 self.window.auto_refresh()
             elif backup:
+                self.guide_backup_added = self.guide_goal == 'backup'
                 self.key.clear()
                 end('已加入备用路由。可打开「备用路由」调整顺序。')
             else:
                 self.guide_tested = (provider, (url, model, key))
                 end(str((result or {}).get("message") or "连接成功，已验证工具调用。"))
                 self._guide_ai()
+            self._refresh_assistant_configuration()
 
         method = self.service.add_backup_api if backup else self.service.save_api if saving else self.service.test_api
+        def failed(message):
+            end(message)
+            self._route_activity('保存设置失败' if saving or backup else '测试连接失败',
+                             f'{message} 可以修正当前设置后重试。')
+            self._refresh_assistant_configuration()
         if not self.window.run(
             '保存接口设置' if saving or backup else '测试接口',
             lambda: method(url, model, key, provider=provider),
-            success, "api", end,
+            success, "api", failed,
         ):
             end("正在处理另一项接口设置，请稍后重试。")
+
+    def _refresh_assistant_configuration(self):
+        ready = getattr(self.window, 'assistant_ready', None)
+        self.guide_finish.setVisible(bool(self.setup_lesson and ready and ready()))
+        refresh = getattr(self.window, 'refresh_assistant_readiness', None)
+        if refresh:
+            refresh()

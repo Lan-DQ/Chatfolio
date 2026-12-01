@@ -54,7 +54,6 @@ REQUIRED = [
     'resources/native/weflow-image-native-win32-x64.node',
     '_internal/rapidocr/config.yaml',
     '_internal/rapidocr/default_models.yaml',
-    '_internal/chatfolio_assistant/wxp-plugin.json',
     *(f'resources/ocr/{Path(name).name}' for name, _ in MODEL_ASSETS.values()),
 ]
 
@@ -269,8 +268,6 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--kernel', default='', help='原版 WeChatExport 目录（取运行时用）')
     ap.add_argument('--ofm-runtime', default='', help='已验证的 OFM 2.5.4 和 Node 运行组件目录')
-    ap.add_argument('--assistant-source', type=Path, default=Path(ROOT).parent / 'Chatfolio-Chat-Assistant',
-                    help='群聊助手仓库目录，默认查找同级的 Chatfolio-Chat-Assistant')
     ap.add_argument('--skip-build', action='store_true', help='跳过 PyInstaller，只组装目录')
     ap.add_argument('--out', default='',
                     help='输出目录（默认 dist\\Chatfolio）。'
@@ -279,11 +276,6 @@ def main():
                     help='打成带控制台的 exe（排查"窗口不出现"这类问题时用，'
                          '能直接看到 Python 的报错）')
     args = ap.parse_args()
-    assistant_source = args.assistant_source.resolve()
-    assistant_package = assistant_source / 'chatfolio_assistant'
-    if not args.skip_build and not all((assistant_package / name).is_file() for name in
-                                       ('__init__.py', 'engine.py', 'wxp-plugin.json')):
-        ap.error('未找到完整的群聊助手源码，请用 --assistant-source 指定助手仓库目录。')
 
     # 输出目录可以整体搬走：旧 exe 正在运行（用户还在测）时不能原地覆盖
     global DIST
@@ -332,7 +324,6 @@ def main():
                 '--workpath', BUILD,
                 '--specpath', BUILD,
                 '--paths', ROOT,
-                '--paths', str(assistant_source),
                 '--paths', os.path.join(ROOT, 'scripts'),
                 '--paths', os.path.join(ROOT, 'runtime', 'python'),
                 '--paths', os.path.join(ROOT, 'exporters'),
@@ -340,7 +331,6 @@ def main():
                 '--icon', os.path.join(ROOT, 'gui', 'theme_assets', 'cream', 'app.ico'),
                 '--add-data', f"{Path(ROOT) / 'gui' / 'desktop_icon.ico'}:gui",
                 '--add-data', f"{updater_dir / 'Chatfolio-Update-Windows.exe'}:update",
-                '--add-data', f"{assistant_package / 'wxp-plugin.json'}:chatfolio_assistant",
                 '--add-data', f"{Path(ROOT) / 'gui' / 'theme_assets'}:gui/theme_assets"]
         # 开发期 ROOT 下可能有指向内核大目录的 junction（runtime/dll/electron/resources），
         # 明确排除掉，避免 PyInstaller 顺着链接把几百 MB 的二进制塞进 exe。

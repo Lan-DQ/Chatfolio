@@ -2,11 +2,13 @@
 from dataclasses import dataclass
 from datetime import datetime
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, QTimer, QVariantAnimation
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal, QVariantAnimation
 from PySide6.QtGui import QColor, QKeySequence, QPainter, QPainterPath, QPen, QPolygonF, QShortcut
 from PySide6.QtWidgets import QDialog, QFrame, QScrollArea, QWidget
+from shiboken6 import isValid
 
 from gui.desktop_appearance import palette, reduce_motion
+from gui.desktop_ai_guidance import guide_colors, nearby_guide_position, paint_guide_arrow, style_guide_bubble
 from gui.desktop_widgets import box, button, card, label
 
 
@@ -19,14 +21,14 @@ class Lesson:
 
 
 LESSONS = (
-    Lesson('先连接微信数据库',
-           '用「连接微信」打开设置。检测本机数据目录，选中微信账号，再获取密钥或使用已保存的密钥。连接成功后可继续。',
-           '有多个微信账号？',
-           '在连接设置中选择本次要使用的账号。每次只连接一个账号，各账号的会话标签、追踪进度和日程会分别保存。'),
-    Lesson('选择 AI 服务',
+    Lesson('先接入 AI',
            '第三方通常可用已有免费额度，但响应可能较慢或不稳定，适合搭配多个路由。DeepSeek 官方接口通常更快，按量收费，可先看用量估算和官方价格。打开「AI 与接口」可以跟着步骤配置。',
            '登录后的聊天数据发给谁？',
            '启用 AI 追踪后，相关聊天和必要依据会发给所选供应商。切换到备用路由时，备用供应商也可能收到分析资料。'),
+    Lesson('连接微信数据库',
+           '用「连接微信」打开设置。检测本机数据目录，选中微信账号，再获取密钥或使用已保存的密钥。',
+           '有多个微信账号？',
+           '在连接设置中选择本次要使用的账号。每次只连接一个账号，各账号的会话标签、追踪进度和日程会分别保存。'),
     Lesson('勾选要关注的会话',
            '在会话列表搜索或勾选会话，再到「数据」开启追踪。经常选同一组，可以打包成标签。以后可点击标签一次选中整组。'),
     Lesson('开启追踪',
@@ -47,14 +49,20 @@ LESSONS = (
 
 
 class DialogGuide(QWidget):
-    """An in-dialog instruction strip and a mouse-transparent focus ring."""
+    """Place an interactive callout beside the dialog's focused control."""
+    step_changed = Signal(str, str)
+
     def __init__(self, dialog):
         super().__init__(dialog)
-        self.ring = _ControlRing(dialog)
+        self.setFixedHeight(0)
+        self.bubble, body = card('dialogGuideBubble', margins=(13, 9, 13, 9), spacing=5)
+        self.bubble.setParent(dialog)
+        self.bubble.hide()
+        self.bubble.setAccessibleName('当前步骤提示')
+        self.ring = _ControlRing(dialog, self.bubble)
         self.ring_update = QTimer(self)
         self.ring_update.setSingleShot(True)
         self.ring_update.timeout.connect(self._sync_ring)
-        frame, body = card('intro', margins=(13, 9, 13, 9), spacing=5)
         head = box(horizontal=True)
         self.heading = label('', 'kicker', True)
         head.addWidget(self.heading, 1)
@@ -63,19 +71,24 @@ class DialogGuide(QWidget):
         body.addLayout(head)
         self.detail = label('', '', True)
         body.addWidget(self.detail)
-        box(self).addWidget(frame)
         self.continue_step = None
         dialog.installEventFilter(self)
 
     def step(self, heading, detail, *targets, action=None):
         self.heading.setText(heading)
         self.detail.setText(detail)
+        for target in self.ring.targets:
+            if isValid(target):
+                target.removeEventFilter(self)
         self.ring.targets = targets
+        for target in targets:
+            target.installEventFilter(self)
         self.continue_step = action[1] if action else None
         self.next.setVisible(action is not None)
         if action:
             self.next.setText(action[0])
         self.ring_update.start(0)
+        self.step_changed.emit(heading, detail)
 
     def _next(self):
         if self.continue_step:
@@ -84,20 +97,35 @@ class DialogGuide(QWidget):
     def _sync_ring(self):
         dialog = self.parentWidget()
         if dialog and dialog.isVisible():
+            visible = [QRect(dialog.mapFromGlobal(target.mapToGlobal(QPoint())), target.size())
+                       for target in self.ring.targets if isValid(target) and target.isVisibleTo(dialog)]
+            style_guide_bubble(self.bubble)
+            width = min(336, dialog.width() - 16)
+            height = self.bubble.layout().heightForWidth(width)
+            size = QSize(width, max(height, self.bubble.minimumSizeHint().height()))
+            corner = nearby_guide_position(dialog.rect(), visible[0], size, avoid=visible[1:]) if visible else None
             self.ring.setGeometry(dialog.rect())
             self.ring.raise_()
             self.ring.show()
+            if corner is None:
+                self.bubble.hide()
+            else:
+                self.bubble.setGeometry(QRect(corner, size))
+                self.bubble.raise_()
+                self.bubble.show()
             self.ring.update()
 
     def eventFilter(self, obj, event):
-        if event.type() in (QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.LayoutRequest):
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.Hide, QEvent.Type.Move,
+                            QEvent.Type.LayoutRequest):
             self.ring_update.start(0)
         return super().eventFilter(obj, event)
 
 
 class _ControlRing(QWidget):
-    def __init__(self, parent):
+    def __init__(self, parent, bubble):
         super().__init__(parent)
+        self.bubble = bubble
         self.targets = ()
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -106,19 +134,25 @@ class _ControlRing(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        accent = QColor(palette()['accent'])
+        accent = QColor(guide_colors()[2])
         painter.setBrush(Qt.BrushStyle.NoBrush)
+        primary = None
         for target in self.targets:
-            if not target.isVisibleTo(self.parentWidget()):
+            if not isValid(target) or not target.isVisibleTo(self.parentWidget()):
                 continue
             corner = self.mapFromGlobal(target.mapToGlobal(QPoint()))
-            rect = QRectF(corner, target.size()).adjusted(-3, -3, 3, 3)
+            rect = QRect(corner, target.size()).adjusted(-3, -3, 3, 3)
+            if primary is None:
+                primary = rect
             glow = QColor(accent)
             glow.setAlpha(56)
             painter.setPen(QPen(glow, 6))
-            painter.drawRoundedRect(rect, 11, 11)
+            painter.drawRoundedRect(QRectF(rect), 11, 11)
             painter.setPen(QPen(accent, 1.8))
-            painter.drawRoundedRect(rect, 10, 10)
+            painter.drawRoundedRect(QRectF(rect), 10, 10)
+        if primary is not None and self.bubble.isVisible():
+            bubble = QRect(self.mapFromGlobal(self.bubble.mapToGlobal(QPoint())), self.bubble.size())
+            paint_guide_arrow(painter, bubble, primary, accent)
 
 
 class Onboarding(QWidget):
@@ -129,7 +163,6 @@ class Onboarding(QWidget):
         self.target_rect = QRectF()
         self.appear = 1.0
         self.suspended_shortcuts = []
-        self.api_ready = False
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAccessibleName('新手教程')
         self.parentWidget().installEventFilter(self)
@@ -158,6 +191,10 @@ class Onboarding(QWidget):
         body.addWidget(self.extra)
         self.action = button('', self.activate_target, 'chip', 'link')
         body.addWidget(self.action, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.verify = button('验证已保存的 AI', window.verify_assistant_readiness, 'chip')
+        body.addWidget(self.verify, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.ask = button('问 AI 助手', self.ask_assistant, 'chip', 'chat')
+        body.addWidget(self.ask, alignment=Qt.AlignmentFlag.AlignLeft)
         controls = box(horizontal=True)
         self.back = button('上一步', lambda: self.goto(self.index - 1), 'quiet')
         controls.addWidget(self.back)
@@ -197,7 +234,7 @@ class Onboarding(QWidget):
         return super().eventFilter(obj, event)
 
     def focusNextPrevChild(self, forward):
-        controls = [item for item in (self.skip, self.info, self.action, self.back, self.next)
+        controls = [item for item in (self.skip, self.info, self.action, self.verify, self.ask, self.back, self.next)
                     if item.isVisible() and item.isEnabled()]
         if not controls:
             return False
@@ -207,10 +244,19 @@ class Onboarding(QWidget):
         return True
 
     def start(self):
-        self.api_ready = False
         self.show()
         self.raise_()
         self.goto(0)
+
+    def resume(self):
+        self.show()
+        self.raise_()
+        self.goto(self.index)
+
+    def ask_assistant(self):
+        if self.window.assistant_ready():
+            self.hide()
+            self.window.open_assistant(from_onboarding=True)
 
     def goto(self, index):
         if not 0 <= index < len(LESSONS):
@@ -226,9 +272,7 @@ class Onboarding(QWidget):
         self.extra.hide()
         self.back.setVisible(index > 0)
         self.action.setVisible(index in (0, 1, 6, 7))
-        self.action.setText({0: '进入连接引导', 1: '选择 AI 配置方式', 6: '打开示例日程', 7: '打开画像与记忆'}.get(index, ''))
-        self.next.setText('开始使用' if index == len(LESSONS) - 1 else '下一步')
-        self.next.setObjectName('quiet' if index == 1 and not self.api_ready else 'primary')
+        self.action.setText({0: '进入 AI 配置引导', 1: '进入连接引导', 6: '打开示例日程', 7: '打开画像与记忆'}.get(index, ''))
         if index <= 2:
             self.window.show_page(0)
         elif index < 6:
@@ -267,21 +311,40 @@ class Onboarding(QWidget):
     def _targets(self):
         window = self.window
         data = window.data_page
-        return (window.connect_badge, window.api_nav, window.chats.search, data.start_button,
+        return (window.api_nav, window.connect_badge, window.chats.search, data.start_button,
                 data.tour_refresh, getattr(data, 'tour_options', data.tabs[1]), window.calendar.tabs[0],
                 window.profile_nav, window.chats.session_list)
 
     def refresh(self):
         connected = bool(self.window.connection.get('connected'))
+        ready = self.window.assistant_ready()
+        verifying = 'assistant-verify' in self.window.jobs
+        can_verify = self.index == 0 and not (ready or verifying) and self.window.assistant_configured()
+        self.ask.setVisible(ready)
+        self.verify.setVisible(can_verify)
+        next_text = '开始使用' if self.index == len(LESSONS) - 1 else '下一步'
         if self.index == 0:
-            self.note.setText('微信数据库已连接，可以继续。' if connected else '完成本机连接后，本步即可继续。')
+            if ready:
+                self.note.setText('AI 已接通。可以继续教程，或向助手提问。')
+                next_text = '继续新手教程'
+            elif verifying:
+                self.note.setText('正在验证已保存的 AI 路由。')
+                next_text = '暂不配置，继续教程'
+            else:
+                self.note.setText('可以验证已保存的 AI，或进入配置更换路由。' if can_verify else
+                                  '测试连接并保存首位响应后，即可使用助手。')
+                next_text = '暂不配置，继续教程'
         elif self.index == 1:
-            self.note.setText('AI 服务已启用，可以继续。' if self.api_ready else '启用 AI 服务后可以自动分析。你也可以稍后再设置。')
+            self.note.setText('微信数据库已连接，可以继续。' if connected else '连接后可以查看已有会话，也可以现在先熟悉界面。')
+            if not connected:
+                next_text = '暂不连接，继续教程'
         self.note.setVisible(self.index in (0, 1))
-        if self.index == 1:
-            self.next.setText('下一步' if self.api_ready else '稍后配置')
-            self.next.setObjectName('primary' if self.api_ready else 'quiet')
-        self.next.setEnabled(self.index != 0 or connected)
+        self.next.setText(next_text)
+        name = 'quiet' if (self.index == 0 and not ready) or (self.index == 1 and not connected) else 'primary'
+        if self.next.objectName() != name:
+            self.next.setObjectName(name)
+            self.next.style().unpolish(self.next)
+            self.next.style().polish(self.next)
         self.place()
 
     def toggle_info(self):
@@ -289,8 +352,6 @@ class Onboarding(QWidget):
         self.place()
 
     def advance(self):
-        if self.index == 0 and not self.window.connection.get('connected'):
-            return
         if self.index == len(LESSONS) - 1:
             self.finish()
         else:
@@ -309,17 +370,13 @@ class Onboarding(QWidget):
             return
         self.hide()
         if self.index == 0:
-            if not self.window.show_connection(guided=True, after=self._restore):
+            if not self.window.show_api(after=lambda _: self._restore(), guided=True):
                 self._restore()
         elif self.index == 1:
-            if not self.window.show_api(after=self._after_api, guided=True):
+            if not self.window.show_connection(guided=True, after=self._restore):
                 self._restore()
         elif not self.window.show_profile(after=lambda _: self._restore(), guided=True):
             self._restore()
-
-    def _after_api(self, configured):
-        self.api_ready = self.api_ready or configured
-        self._restore()
 
     def _show_example(self):
         dialog = QDialog(self)
@@ -398,9 +455,9 @@ class Onboarding(QWidget):
         choices = [(x, below), (x, above), (right, y), (left, y)]
         if target.isEmpty():
             choices = [(x, y)]
-        elif self.index == 0:
+        elif self.index == 1:
             choices.insert(0, (target.right() - width, below))
-        elif self.index in (1, 2, 6, 7):
+        elif self.index in (0, 2, 6, 7):
             choices.insert(0, (right, y))
         positions = [QRectF(max(view.left() + 15, min(px, view.right() - width - 15)),
                             max(view.top() + 15, min(py, view.bottom() - height - 15)), width, height)

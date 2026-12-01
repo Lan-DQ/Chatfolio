@@ -11,6 +11,9 @@ from gui.desktop_widgets import box, button, card, empty_layout, label, scroll
 from workspace_dashboard import CHINA, NAMES, build_dashboard, dashboard_wallets, provider_model
 
 
+_PURPOSE_NAMES = {'assistant': 'AI 助手', 'analysis': '追踪分析', 'test': '连接测试'}
+
+
 def _number(value):
     return f'{value:,.2f}'.rstrip('0').rstrip('.') if value is not None else '未回报'
 
@@ -146,6 +149,13 @@ def _total_tokens(rows):
     return sum(row.get('input_tokens', 0) + row.get('output_tokens', 0) for row in rows)
 
 
+def _purpose_tokens(usage, suffix=''):
+    requests = usage.get('requests', 0)
+    if requests and requests == usage.get('unreported_requests'):
+        return '未回报'
+    return f"{usage.get('total_tokens', 0):,}{suffix}"
+
+
 def _data_row(layout, title, description, tail=''):
     frame, row = card('rowCard', horizontal=True, margins=(13, 9, 13, 9), spacing=14)
     text = box(spacing=3)
@@ -189,6 +199,9 @@ def _model_table(rows):
         if missing and missing == row.get('requests'):
             data = (data[0], '未回报', '未回报', '未回报', *data[4:])
         hint = [row['model'], row['source']]
+        if purposes := row.get('local_purposes'):
+            hint.extend(f"{name} {_purpose_tokens(purposes[key], ' Token')}"
+                        for key, name in _PURPOSE_NAMES.items() if key in purposes)
         if missing:
             hint.append(f'{missing:,} 次请求未回报 Token')
         if 'duration' in row:
@@ -226,7 +239,7 @@ class UsageDialog(QDialog):
         heading, header = card('hero', horizontal=True, margins=(19, 14, 17, 14), spacing=15)
         titles = box(spacing=3)
         titles.addWidget(label('用量与路由', 'heroTitle'))
-        titles.addWidget(label('北京时间 · 查看请求、积分余额和当前分析状态', 'heroSub', True))
+        titles.addWidget(label('北京时间 · 查看助手和分析用量、积分余额与路由状态', 'heroSub', True))
         header.addLayout(titles, 1)
         self.reload_button = button('刷新指标', self._refresh, 'heroButton', 'refresh')
         header.addWidget(self.reload_button, alignment=Qt.AlignmentFlag.AlignVCenter)
@@ -266,7 +279,7 @@ class UsageDialog(QDialog):
         sections.setSizeConstraint(QLayout.SizeConstraint.SetMinAndMaxSize)
         self.summary = box(horizontal=True, spacing=9)
         self.tiles = {}
-        for name in ('Token 合计', '请求与失败', '请求累计耗时', '整轮实际耗时'):
+        for name in ('Token 合计', '请求与失败', '分析请求耗时', '分析整轮耗时'):
             tile, body = card(margins=(13, 10, 13, 10), spacing=3)
             body.addWidget(label(name, 'muted'))
             value = label('—', 'large')
@@ -276,6 +289,20 @@ class UsageDialog(QDialog):
             self.tiles[name] = value, note
             self.summary.addWidget(tile, 1)
         sections.addLayout(self.summary)
+        usage_purposes = self._section(sections, '按用途 · 工作台记录')
+        purposes = box(horizontal=True, spacing=9)
+        self.purpose_tiles = {}
+        for key, name in _PURPOSE_NAMES.items():
+            tile, body = card('rowCard', margins=(13, 9, 13, 9), spacing=3)
+            body.addWidget(label(name, 'muted'))
+            value, note = label('—', 'section'), label('', 'small', True)
+            body.addWidget(value)
+            body.addWidget(note)
+            self.purpose_tiles[key] = value, note
+            purposes.addWidget(tile, 1)
+        usage_purposes.addLayout(purposes)
+        self.purpose_scope = label('', 'small', True)
+        usage_purposes.addWidget(self.purpose_scope)
         trend, graph = card(spacing=5)
         graph.addWidget(label('近 14 天 · Token 趋势', 'section'))
         self.trend = TokenTrend()
@@ -295,6 +322,7 @@ class UsageDialog(QDialog):
         self.live_timer.setInterval(800)
         self.live_timer.timeout.connect(self._paint_live)
         self.window.dispatch.analysis_progress.connect(self._paint_live)
+        self.window.dispatch.account_changed.connect(self._account_changed)
         self.poll = QTimer(self)
         self.poll.setInterval(15000)
         self.poll.timeout.connect(self._poll)
@@ -332,6 +360,20 @@ class UsageDialog(QDialog):
         self._load()
         self._load_wallets()
 
+    def _account_changed(self):
+        if self.closed:
+            return
+        self.snapshot = None
+        self.status.setText('账号已切换，正在读取用量…')
+        for value, note in (*self.tiles.values(), *self.purpose_tiles.values()):
+            value.setText('—')
+            note.clear()
+        self.purpose_scope.clear()
+        self.trend.set_entries({})
+        empty_layout(self.models)
+        self._paint_wallets()
+        self._load()
+
     def _jump_to_live(self):
         first = self.live_area.itemAt(0)
         if first and first.widget():
@@ -341,6 +383,7 @@ class UsageDialog(QDialog):
         if self.closed:
             return
         day = self.date.date().toString('yyyy-MM-dd')
+        account = self.service._account or ''
         self.next_day.setEnabled(self.date.date() < self._today())
         key = f'ofm-dashboard:{id(self)}'
         if key in self.window.jobs:
@@ -354,7 +397,7 @@ class UsageDialog(QDialog):
         def current():
             if self.closed:
                 return False
-            if self.date.date().toString('yyyy-MM-dd') != day:
+            if self.date.date().toString('yyyy-MM-dd') != day or (self.service._account or '') != account:
                 self._load()
                 return False
             return True
@@ -374,7 +417,7 @@ class UsageDialog(QDialog):
                 self.status.setText('用量暂未读取，请刷新指标')
                 self.status.setToolTip(str(message))
 
-        self.window.run('', lambda: build_dashboard(self.service, day), show, key, failed)
+        self.window.run('', lambda: build_dashboard(self.service, day, account=account), show, key, failed)
 
     def _load_wallets(self):
         key = f'ofm-wallets:{id(self)}'
@@ -405,19 +448,33 @@ class UsageDialog(QDialog):
             'Token 合计': (f'{_total_tokens(rows):,}' if unreported != requests or requests == 0 else '未回报',
                           f'{unreported:,} 次请求未回报' if unreported else '输入 + 输出 · 缓存计入输入'),
             '请求与失败': (f'{requests:,} 次', f'可见失败 {sum(failures):,} 次' if observed else '失败次数历史未记录'),
-            '请求累计耗时': (_seconds(sum(durations) if durations else None),
+            '分析请求耗时': (_seconds(sum(durations) if durations else None),
                              f'本机已计时 {timed:,} 次 · 含并行' if timed else '并行请求分别计时'),
-            '整轮实际耗时': (_seconds(data['wall']), '本机已完成刷新轮次合计'),
+            '分析整轮耗时': (_seconds(data['wall']), '本机已完成刷新轮次合计'),
         }
         for name, (value, note) in captions.items():
             self.tiles[name][0].setText(value)
             self.tiles[name][1].setText(note)
         self.trend.set_entries(data['graph'])
+        self._paint_purposes(data)
         self._paint_models(data)
         self._paint_wallets()
         self._paint_routes(data)
         self._paint_limits(data)
         self._paint_live()
+
+    def _paint_purposes(self, data):
+        for key, (value, note) in self.purpose_tiles.items():
+            usage = data['purposes'].get(key, {})
+            value.setText(_purpose_tokens(usage, ' Token'))
+            caption = f"{usage.get('requests', 0):,} 次请求"
+            if missing := usage.get('unreported_requests'):
+                caption += f' · {missing:,} 次未回报 Token'
+            note.setText(caption)
+        scope = '用途拆分来自工作台本机记录，按当前微信账号统计。第三方平台汇总覆盖整个账号池。'
+        if unlinked := data['unlinked_assistant_requests']:
+            scope += f' 助手用量含 {unlinked:,} 次本机未关联微信的请求。'
+        self.purpose_scope.setText(scope)
 
     def _paint_models(self, data):
         empty_layout(self.models)
@@ -433,8 +490,8 @@ class UsageDialog(QDialog):
             header.addWidget(label(f'{_total_tokens(rows):,} Token · {names}', 'small'))
             self.models.addLayout(header)
             self.models.addWidget(_model_table(rows))
-        self.models.addWidget(label('网关汇总本机账号池，工作台记录按当前微信账号统计。网关速度与首字按有回报的账号取均值。'
-                                    '端到端速度包含等待时间。悬停可查看模型 ID。',
+        self.models.addWidget(label('网关速度与首字按有回报的账号取均值。端到端速度包含等待时间。'
+                                    '悬停可查看模型 ID 和本机用途。',
                                     'small', True))
 
     def _paint_wallets(self):

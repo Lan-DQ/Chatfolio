@@ -40,6 +40,13 @@ def test_read_reuses_archive_and_fills_gaps_without_enabling_tracking(tmp_path):
     archive = tools.export(GROUP, STAMP - 65, STAMP - 30)
     assert Path(archive).is_dir()
     assert source.scans == [(GROUP['id'], STAMP - 65, STAMP - 30)]
+    unrelated = {'id': 'another@chatroom', 'title': '其他群', 'timestamp': STAMP}
+    ranked = tools.rank_groups([unrelated, GROUP], STAMP - 65, STAMP - 30, ['实验报告'])
+    assert [row['id'] for row in ranked] == [GROUP['id'], unrelated['id']]
+    assert source.scans == [(GROUP['id'], STAMP - 65, STAMP - 30)]
+    sampled, miss, limited = tools.sample_messages(GROUP, STAMP - 65, STAMP - 30, lambda _: None,
+                                                   terms=['实验报告'])
+    assert not miss and not limited and len(sampled) == 1 and sampled[0]['text'] == '需要交实验报告。'
     rows, missing, limited = tools.messages(GROUP, STAMP - 65, STAMP, lambda _: None)
     assert not missing and not limited
     assert source.scans == [(GROUP['id'], STAMP - 65, STAMP - 30), (GROUP['id'], STAMP - 30, STAMP)]
@@ -120,3 +127,5 @@ def test_assistant_uses_configured_fallback_and_respects_supplier_cooldown(tmp_p
     assert service.preferences.get(supplier_key)['reason'] == '供应商限流'
     assert tools.answer(query, lambda _: None) == '已查询'
     assert selected == [first['model'], second['model'], second['model']]
+    reported = service.usage.summary('account-test')['by_stage']['assistant']
+    assert reported['requests'] == reported['unreported_requests'] == 3
