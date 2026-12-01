@@ -1,0 +1,15 @@
+{
+  "1": {"local_type": "1", "message_content": "[表情]"},
+  "49_plaintext": {"local_type": "266287972401", "message_content": "「测试甲」拍了拍「测试乙」"},
+  "47": {"local_type": "47", "message_content": "<msg><emoji/></msg>"},
+  "3": {"local_type": "3", "message_content": "<msg><img/></msg>"},
+  "43": {"local_type": "43", "message_content": "<msg><videomsg playlength=\"8\"/></msg>"},
+  "10000": {"local_type": "10000", "message_content": "<sysmsg type=\"revokemsg\"><revokemsg><content>测试成员撤回了一条消息</content></revokemsg></sysmsg>"},
+  "34": {"local_type": "34", "message_content": "<msg><voicemsg voicelength=\"4601\"/></msg>"},
+  "48": {"local_type": "48", "message_content": "<msg><location poiname=\"某机场航站楼\"/></msg>"},
+  "49_t57": {"local_type": "244813135921", "message_content": "<msg><appmsg><title>示例答复</title><type>57</type><refermsg><displayname>测试成员</displayname><content>某句话</content></refermsg></appmsg></msg>"},
+  "50": {"local_type": "50", "message_content": "<voipmsg><msg>通话时长 26:21</msg></voipmsg>"},
+  "49_t87": {"local_type": "373662154801", "message_content": "<msg><appmsg><type>87</type><datadesc>某通知</datadesc></appmsg></msg>"},
+  "49_t53": {"local_type": "227633266737", "message_content": "<msg><appmsg><title>测试接龙</title><type>53</type></appmsg></msg>"},
+  "42": {"local_type": "42", "message_content": "SampleSender:\n<msg nickname=\"某单位\"/>"}
+}
